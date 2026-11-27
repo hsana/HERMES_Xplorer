@@ -23,7 +23,7 @@ Type one query per line in the **Queries** box, then **Search**:
 | `341.5468 40.1073` or `22:46:11.2 +40:06:26` | coordinates (degrees or sexagesimal) |
 | `prog:10` | every observation of program 10 |
 
-Options: **Radius** (arcsec, default 10), **Only program ID**, **Include calibrations**. Lines starting with `#` are ignored. **Load query file…** reads a text file with the same syntax.
+Options: **Radius** (arcsec, default 10), **Only program ID**, **Include calibrations**. Text after a `#` is ignored, so the example lines in the box work as they are once you remove the leading `#`. **Load query file…** reads a text file with the same syntax.
 
 The table shows the observations. **Green** rows have a reduced spectrum in the archive; **red** rows do not (or you have no read access).
 

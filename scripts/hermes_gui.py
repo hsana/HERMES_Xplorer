@@ -14,10 +14,10 @@ import pandas as pd
 import hermes_archive as ha
 
 HINT = """# One query per line:
-#   BD+39 4926            target name (resolved with Sesame)
-#   341.5468 40.1073      RA Dec in degrees
-#   22:46:11.2 +40:06:26  RA Dec sexagesimal
-#   prog:10               program ID
+#   BD+39 4926            # target name (resolved with Sesame)
+#   341.5468 40.1073      # RA Dec in degrees
+#   22:46:11.2 +40:06:26  # RA Dec sexagesimal
+#   prog:10               # program ID
 """
 TABLE_COLS = ["query", "unseq", "date-avg", "object", "prog_id", "obsmode",
               "exptime", "airmass", "snr", "sep_arcsec", "match"]
