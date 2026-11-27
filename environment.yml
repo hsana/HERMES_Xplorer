@@ -1,0 +1,13 @@
+name: hermes
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - pandas
+  - astropy
+  - astroquery
+  - scipy
+  - matplotlib
+  - tqdm
+  - jupyterlab
