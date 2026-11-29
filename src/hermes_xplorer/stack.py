@@ -187,7 +187,8 @@ class StackWindow(tk.Toplevel):
         self.result = res
         w, flux = res["w"], res["flux"]
         self.fig.clear()
-        gs = self.fig.add_gridspec(2, 1, height_ratios=[1, 1.5], hspace=0.3)
+        gs = self.fig.add_gridspec(2, 1, height_ratios=[1, 1.5], hspace=0.35,
+                                   left=0.24, right=0.93, top=0.95, bottom=0.08)
         a1 = self.fig.add_subplot(gs[0])
         for f in res["aligned"]:
             a1.plot(w, f, lw=0.3, color="0.65", alpha=0.5)
@@ -214,7 +215,7 @@ class StackWindow(tk.Toplevel):
         fin = img[np.isfinite(img)]
         if fin.size:
             lo, hi = np.percentile(fin, [1, 99.5])
-            im = a2.imshow(img, aspect="auto", origin="upper", cmap="gray_r", vmin=lo, vmax=hi,
+            im = a2.imshow(img, aspect="auto", origin="upper", cmap="gray", vmin=lo, vmax=hi,
                            extent=[v[0], v[-1], len(order) - 0.5, -0.5], interpolation="nearest")
             self.fig.colorbar(im, ax=a2, fraction=0.025, pad=0.01, label="normalised flux")
         step = max(1, len(order) // 25)
@@ -225,7 +226,10 @@ class StackWindow(tk.Toplevel):
         a2.set_xlabel(f"v from {name} (km/s)")
         a2.set_title("Dynamic spectrum (ordered by BJD; equal row heights)", fontsize=10)
         self.canvas.draw()
-        self.status.set(f"{res['n']} spectra stacked")
+        n_raw = sum(1 for s in self.spectra if not s.get("norm"))
+        self.status.set(f"{res['n']} spectra stacked" + (
+            f" · {n_raw} not continuum-normalised (only divided by their median): normalise them "
+            "first for a clean stack" if n_raw else ""))
 
     def save_stacked(self):
         if not self.result:
