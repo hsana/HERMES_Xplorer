@@ -190,6 +190,20 @@ def test_scan_directory(tmp_path):
     assert df["unseq"].tolist() == [1235, 1234]                       # ordered by BJD
     assert df["snr_src"].tolist() == ["", "header"] and df["snr"].iloc[1] == 42.0
     assert set(df["reduced"]) == {"ok"} and set(df["query"]) == {"spectra"}
+    assert df["normalised"].tolist() == [False, False]
+    # a file written by the normalisation tool is recognised as continuum-normalised
+    from hermes_xplorer import norm
+    src = d / "00001234_HRF_OBJ_ext_CosmicsRemoved_log_merged_cf.fits"
+    an = norm.compute_anchors(LAM, synth_flux(), {"telluric": False})
+    nf, _ = norm.normalise(LAM, synth_flux(), an)
+    norm.save_normalised(d / "00001234_norm.fits", LAM, nf, src, an, "pchip")
+    df2 = ha.scan_directory(d)
+    assert df2.set_index("filename")["normalised"].to_dict() == {
+        str(d / "00001234_HRF_OBJ_ext_CosmicsRemoved_log_merged_cf.fits"): False,
+        str(d / "00001235_HRF_OBJ_ext_CosmicsRemoved_log_merged_cf.fits"): False,
+        str(d / "00001234_norm.fits"): True}
+    assert ha.read_spectrum(d / "00001234_norm.fits")[2]["NORMALISED"] is True
+    assert ha.read_spectrum(src)[2]["NORMALISED"] is False
     with pytest.raises(NotADirectoryError):
         ha.scan_directory(tmp_path / "missing")
 

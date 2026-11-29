@@ -465,6 +465,14 @@ def copy_observations(obs: pd.DataFrame, outdir: str | Path, product: str = "mer
     return pd.DataFrame(status)
 
 
+def is_normalised_header(hd) -> bool:
+    """True for files written by the normalisation tool (it adds a HISTORY line)."""
+    try:
+        return "Continuum-normalised" in str(hd.get("HISTORY", ""))
+    except Exception:
+        return False
+
+
 def read_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
     """Wavelength (Angstrom), flux and a few header values of a 1-D HERMES FITS spectrum.
 
@@ -479,6 +487,7 @@ def read_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
     wave = np.exp(x) if "log" in str(hd.get("CTYPE1", "")).lower() else x
     info = {k: hd.get(k) for k in ("OBJECT", "DATE-AVG", "BJD", "BVCOR", "EXPTIME",
                                    "SNR50", "SNR65", "SNR81")}
+    info["NORMALISED"] = is_normalised_header(hd)
     return wave, flux, info
 
 
@@ -607,7 +616,8 @@ def scan_directory(directory: str | Path, recursive: bool = False,
             "filename": str(f), "night": f.parent.name, "science": True,
             "_norm": normalize_name(hd.get("OBJECT", "")), "sep_arcsec": np.nan,
             "match": "local", "snr": float(h) if has_snr else np.nan,
-            "snr_src": "header" if has_snr else "", "reduced": "ok", "path": str(f)})
+            "snr_src": "header" if has_snr else "", "reduced": "ok", "path": str(f),
+            "normalised": is_normalised_header(hd)})
     df = pd.DataFrame(rows)
     if not df.empty:
         df = df.sort_values(["bjd", "unseq"]).reset_index(drop=True)

@@ -584,10 +584,10 @@ class App(tk.Tk):
                     path = ha.find_spectrum(row, local)
                     if path is None:
                         raise FileNotFoundError("no merged spectrum in the archive")
-                    w, f, _ = ha.read_spectrum(path)
+                    w, f, info = ha.read_spectrum(path)
                     snr = row["snr"] if "snr" in row.index and pd.notna(row["snr"]) else None
                     bjd = row["bjd"] if pd.notna(row["bjd"]) else None
-                    self.q.put(("spectrum", (label, w, f, path, False, snr, bjd)))
+                    self.q.put(("spectrum", (label, w, f, path, bool(info.get("NORMALISED")), snr, bjd)))
                     ok += 1
                 except Exception as e:
                     self.q.put(("log", f"Cannot plot {label}: {e}"))
