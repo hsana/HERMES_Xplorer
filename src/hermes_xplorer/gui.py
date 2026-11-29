@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Tkinter GUI for the HERMES archive (see hermes_archive.py for the logic)."""
+"""Tkinter GUI for the HERMES archive (see archive.py for the logic)."""
 from __future__ import annotations
 
 import queue
@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 import numpy as np
 import pandas as pd
 
-import hermes_archive as ha
+from . import archive as ha
 
 HINT = """# One query per line:
 #   BD+39 4926            # target name (resolved with Sesame)
@@ -61,6 +61,7 @@ class PlotWindow(tk.Toplevel):
         self.tools = tools
         ttk.Button(tools, text="Normalise…", command=self.open_normalise).pack(side="left")
         ttk.Button(tools, text="Line preview…", command=self.open_lines).pack(side="left", padx=6)
+        ttk.Button(tools, text="Stack / dynamic…", command=self.open_stack).pack(side="left")
         ttk.Button(tools, text="Save figure…", command=self.save_figure).pack(side="left")
         ttk.Label(tools, text="Tools for the spectra shown below").pack(side="left", padx=8)
         self.message = ""
@@ -71,8 +72,9 @@ class PlotWindow(tk.Toplevel):
         self.toolbar.update()
         self.redraw()
 
-    def add(self, label, wave, flux, path=None, norm=False):
-        self.spectra.append({"label": label, "w": wave, "f": flux, "path": path, "norm": norm})
+    def add(self, label, wave, flux, path=None, norm=False, snr=None, bjd=None):
+        self.spectra.append({"label": label, "w": wave, "f": flux, "path": path, "norm": norm,
+                             "snr": snr, "bjd": bjd})
         self.redraw()
 
     def clear(self):
@@ -95,7 +97,7 @@ class PlotWindow(tk.Toplevel):
             index = self._choose_spectrum()
             if index is None:
                 return
-        from hermes_norm import NormalizeWindow
+        from .norm import NormalizeWindow
         sp = self.spectra[index]
         NormalizeWindow(self, sp["label"], sp["w"], sp["f"], sp.get("path"),
                         apply_cb=lambda nf, label, path: self.replace_spectrum(index, nf, label, path))
@@ -124,8 +126,15 @@ class PlotWindow(tk.Toplevel):
         if f:
             self.fig.savefig(f, dpi=200)
 
+    def open_stack(self):
+        if len(self.spectra) < 2:
+            messagebox.showinfo("HERMES", "Plot at least two spectra first.", parent=self)
+            return
+        from .stack import StackWindow
+        StackWindow(self)
+
     def open_lines(self):
-        from hermes_lines import LinePreviewWindow
+        from .lines import LinePreviewWindow
         LinePreviewWindow(self)
 
     def note(self, text):
@@ -194,9 +203,10 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("HERMES archive")
-        self.geometry("1100x720")
+        self.geometry("1280x740")
         self.df: pd.DataFrame | None = None
         self.obs = pd.DataFrame()
+        self.search_info: dict = {}
         self.q: queue.Queue = queue.Queue()
         self._build()
         self._busy("Loading overview table…")
@@ -205,6 +215,14 @@ class App(tk.Tk):
 
     # -- layout -----------------------------------------------------------
     def _build(self):
+        info = ttk.Frame(self, padding=(8, 6, 8, 0))
+        info.pack(fill="x")
+        self.overview_text = tk.StringVar(value="Overview table: loading…")
+        self.overview_label = tk.Label(info, textvariable=self.overview_text, anchor="w",
+                                       justify="left", fg="#333333", wraplength=950)
+        self.overview_label.pack(side="left", fill="x", expand=True)
+        self.b_refresh = ttk.Button(info, text="Refresh overview", command=self._refresh)
+        self.b_refresh.pack(side="right")
         top = ttk.Frame(self, padding=8)
         top.pack(fill="x")
         left = ttk.LabelFrame(top, text="Queries", padding=6)
@@ -343,9 +361,15 @@ class App(tk.Tk):
         return out
 
     # -- background work (results come back through self.q) ----------------
-    def _load(self):
+    def _refresh(self):
+        """Rebuild the parquet cache from the overview TSV."""
+        self._busy("Rebuilding the overview cache…")
+        self.b_refresh.configure(state="disabled")
+        threading.Thread(target=self._load, args=(True,), daemon=True).start()
+
+    def _load(self, refresh=False):
         try:
-            df = ha.load_overview()
+            df = ha.load_overview(refresh=refresh)
             self.q.put(("loaded", df))
         except Exception as e:
             self.q.put(("fatal", str(e)))
@@ -393,7 +417,7 @@ class App(tk.Tk):
 
         def work():
             try:
-                ha.save_lists(obs, out)
+                ha.save_lists(obs, out, info=self.search_info, product=product)
                 st = ha.copy_observations(
                     obs, out, product,
                     progress=lambda i, n, s: self.q.put(("progress", (i, n))))
@@ -434,7 +458,9 @@ class App(tk.Tk):
                     if path is None:
                         raise FileNotFoundError("no merged spectrum in the archive")
                     w, f, _ = ha.read_spectrum(path)
-                    self.q.put(("spectrum", (label, w, f, path)))
+                    snr = row["snr"] if "snr" in row.index and pd.notna(row["snr"]) else None
+                    bjd = row["bjd"] if pd.notna(row["bjd"]) else None
+                    self.q.put(("spectrum", (label, w, f, path, False, snr, bjd)))
                     ok += 1
                 except Exception as e:
                     self.q.put(("log", f"Cannot plot {label}: {e}"))
@@ -463,7 +489,7 @@ class App(tk.Tk):
         out = self.outdir.get().strip()
         if not out:
             return
-        from hermes_norm import BatchNormalizeDialog
+        from .norm import BatchNormalizeDialog
         BatchNormalizeDialog(self, [r for _, r in obs.iterrows()], out, out)
 
     def _snr(self):
@@ -498,7 +524,11 @@ class App(tk.Tk):
                 kind, p = self.q.get_nowait()
                 if kind == "loaded":
                     self.df = p
-                    self._log(f"Overview: {p.attrs['source']} ({len(p)} rows)")
+                    text = ha.overview_summary(p)
+                    self.overview_text.set(text)
+                    self.overview_label.configure(fg="#b35900" if p.attrs.get("stale") else "#333333")
+                    self.b_refresh.configure(state="normal")
+                    self._log(text)
                     self._idle("Ready")
                 elif kind == "fatal":
                     self._idle("No overview table")
@@ -525,6 +555,7 @@ class App(tk.Tk):
                 elif kind == "log":
                     self._log(p)
                 elif kind == "found":
+                    self.search_info = p.attrs.get("search", {})
                     self.prog.stop(); self.prog.configure(mode="determinate", value=0)
                     self.obs = p
                     self.tree.delete(*self.tree.get_children())

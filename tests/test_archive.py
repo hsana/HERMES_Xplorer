@@ -1,0 +1,233 @@
+import datetime as dt
+import json
+import os
+import urllib.error
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from hermes_xplorer import archive as ha
+from conftest import LAM, synth_flux, write_spectrum
+
+SESAME_TEXT = """# HD 36861\t#Q1
+#=Sca=Simbad (CfA, via client/server):    1   160ms
+%@ @1553191
+%C.0 O8III
+%J 341.50010000 +40.10010000 = 22 46 00.0  +40 06 00.4
+%I.0 HD  36861
+%I   BD+09  1029
+%I   V* lam Ori A
+#====Done====
+"""
+
+
+# ---- parsing -----------------------------------------------------------------
+@pytest.mark.parametrize("text,kind,value", [
+    ("BD+39 4926", "name", "BD+39 4926"),
+    ("BD+39 4926   # target name", "name", "BD+39 4926"),
+    ("341.5468 40.1073", "coord", (341.5468, 40.1073)),
+    ("341.5468 40.1073   # RA Dec in degrees", "coord", (341.5468, 40.1073)),
+    ("prog:10", "prog", 10),
+    ("p23", "prog", 23),
+    ("7", "prog", 7),
+    ("HD 36861", "name", "HD 36861"),          # must not be mistaken for coordinates
+    ("M 31", "name", "M 31"),
+])
+def test_parse_query(text, kind, value):
+    q = ha.parse_query(text)
+    assert (q.kind, q.value) == (kind, value)
+
+
+def test_parse_query_sexagesimal_and_blank():
+    q = ha.parse_query("22:46:11.2 +40:06:26   # RA Dec sexagesimal")
+    assert q.kind == "coord"
+    assert q.value == pytest.approx((341.5467, 40.1072), abs=1e-3)
+    assert ha.parse_query("   # only a comment") is None
+    assert ha.parse_query("") is None
+
+
+def test_normalize_name_and_labels():
+    assert ha.normalize_name("BD+39 4926") == ha.normalize_name("bd+39.4926") == "BD394926"
+    assert ha.Query("prog", 10).label == "prog_10"
+    assert ha.Query("name", "BD+39 4926").label == "BD+39_4926"
+
+
+def test_angular_separation():
+    assert ha.angular_separation_deg(10.0, 20.0, 10.0, 20.0) == pytest.approx(0, abs=1e-12)
+    assert ha.angular_separation_deg(10.0, 0.0, 10.0, 1.0) == pytest.approx(1.0)
+    # RA offsets shrink with cos(dec)
+    assert ha.angular_separation_deg(10.0, 60.0, 11.0, 60.0) == pytest.approx(0.5, rel=1e-2)
+
+
+# ---- overview and its cache -----------------------------------------------------
+def test_overview_cache_lifecycle(fake_archive):
+    d1 = ha.load_overview()
+    assert d1.attrs["from_cache"] is False and d1.attrs["cache_created"]
+    assert len(d1) == 5 and d1["science"].sum() == 4
+    assert d1.attrs["cache_error"] == ""
+    d2 = ha.load_overview()
+    assert d2.attrs["from_cache"] is True and not d2.attrs["stale"]
+    assert d2.attrs["cache_created"] == d1.attrs["cache_created"]
+    # the archive table changes -> flagged stale, but not silently rebuilt
+    tsv = fake_archive / "HermesFullDataOverview.tsv"
+    later = tsv.stat().st_mtime + 3600
+    os.utime(tsv, (later, later))
+    d3 = ha.load_overview()
+    assert d3.attrs["from_cache"] is True and d3.attrs["stale"] is True
+    assert "NEWER" in ha.overview_summary(d3)
+    d4 = ha.load_overview(refresh=True)
+    assert d4.attrs["from_cache"] is False and not d4.attrs["stale"]
+    assert "cache created" in ha.overview_summary(d4)
+
+
+def test_overview_cache_outside_repo(fake_archive, tmp_path):
+    ha.load_overview()
+    assert (tmp_path / "cache" / "overview.parquet").is_file()
+    repo = ha.REPO_ROOT
+    assert not list(repo.rglob("*.parquet"))
+
+
+# ---- queries --------------------------------------------------------------------
+def test_run_query_program_and_coordinates(fake_archive):
+    df = ha.load_overview()
+    prog = ha.run_query(df, ha.Query("prog", 10))
+    assert sorted(prog["unseq"]) == [1001, 1002, 1003] and set(prog["match"]) == {"program"}
+    cone = ha.run_query(df, ha.Query("coord", (341.5, 40.1)), radius_arcsec=5)
+    assert sorted(cone["unseq"]) == [1001, 1002, 1003]
+    assert cone["sep_arcsec"].max() < 5
+    tight = ha.run_query(df, ha.Query("coord", (341.5, 40.1)), radius_arcsec=0.1)
+    assert list(tight["unseq"]) == [1001]
+    assert ha.run_query(df, ha.Query("prog", 10), include_calibration=True)["unseq"].tolist() == [1001, 1002, 1003]
+
+
+def test_run_query_name_uses_aliases(fake_archive, monkeypatch):
+    # the cone is made too small to help: only identifiers can match
+    monkeypatch.setattr(ha, "resolve_target",
+                        lambda name, **k: ha.Resolved(200.0, 0.0, ["HD  36861", "BD+09 1029"], "test"))
+    df = ha.load_overview()
+    res = ha.run_query(df, ha.Query("name", "lam Ori"), radius_arcsec=1)
+    assert sorted(res["unseq"]) == [1001, 1002, 1003] and set(res["match"]) == {"name"}
+
+
+def test_run_query_survives_offline(fake_archive, monkeypatch):
+    def boom(*a, **k):
+        raise ConnectionError("offline")
+    monkeypatch.setattr(ha, "resolve_target", boom)
+    msgs = []
+    res = ha.run_query(ha.load_overview(), ha.Query("name", "HD 36861"), log=msgs.append)
+    assert sorted(res["unseq"]) == [1001, 1002, 1003] and any("OBJECT name only" in m for m in msgs)
+
+
+def test_run_queries_records_search_info(fake_archive):
+    df = ha.load_overview()
+    out = ha.run_queries(df, [ha.Query("prog", 10), ha.Query("coord", (10.0, -20.0))], radius_arcsec=3)
+    info = out.attrs["search"]
+    assert [q["label"] for q in info["queries"]] == ["prog_10", "coord_10.00000_-20.00000"]
+    assert info["radius_arcsec"] == 3 and info["overview"]["source"].endswith(".tsv")
+    assert set(out["query"]) == {"prog_10", "coord_10.00000_-20.00000"}
+
+
+# ---- name resolution ---------------------------------------------------------------
+def test_parse_sesame():
+    r = ha.parse_sesame(SESAME_TEXT)
+    assert (r.ra, r.dec) == pytest.approx((341.5001, 40.1001))
+    assert "V* lam Ori A" in r.aliases and "HD  36861" in r.aliases
+    assert ha.parse_sesame("#! *** Nothing found ***") is None
+
+
+class _Resp:
+    def __init__(self, text):
+        self.text = text
+
+    def read(self):
+        return self.text.encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_resolve_target_fallback_and_cache(fake_archive, monkeypatch):
+    calls = []
+
+    def fake_urlopen(url, timeout=0):
+        calls.append(url)
+        if "harvard" in url:
+            raise urllib.error.URLError("down")
+        return _Resp(SESAME_TEXT)
+    monkeypatch.setattr(ha.urllib.request, "urlopen", fake_urlopen)
+    r = ha.resolve_target("HD 36861")
+    assert r.source == "cds.unistra.fr" and len(calls) == 2
+    r2 = ha.resolve_target("hd36861")           # same normalised name: served from the local cache
+    assert r2.source == "cache" and len(calls) == 2 and r2.aliases == r.aliases
+
+
+def test_resolve_target_errors(fake_archive, monkeypatch):
+    monkeypatch.setattr(ha.urllib.request, "urlopen",
+                        lambda url, timeout=0: (_ for _ in ()).throw(urllib.error.URLError("down")))
+    with pytest.raises(ConnectionError):
+        ha.resolve_target("Nothing Real 1")
+    monkeypatch.setattr(ha.urllib.request, "urlopen", lambda url, timeout=0: _Resp("#! nothing found"))
+    with pytest.raises(LookupError):
+        ha.resolve_target("Nothing Real 2")
+
+
+# ---- local directory, S/N, copies -------------------------------------------------------
+def test_scan_directory(tmp_path):
+    d = tmp_path / "spectra"
+    d.mkdir()
+    write_spectrum(d / "00001234_HRF_OBJ_ext_CosmicsRemoved_log_merged_cf.fits", synth_flux(), snr65=42.0,
+                   bjd=2459000.5)
+    write_spectrum(d / "00001235_HRF_OBJ_ext_CosmicsRemoved_log_merged_cf.fits", synth_flux(seed=1),
+                   bjd=2459000.4)
+    from astropy.io import fits
+    fits.PrimaryHDU(np.zeros((3, 3))).writeto(d / "raw_2d.fits")
+    (d / "notes.txt").write_text("not a spectrum")
+    df = ha.scan_directory(d)
+    assert df["unseq"].tolist() == [1235, 1234]                       # ordered by BJD
+    assert df["snr_src"].tolist() == ["", "header"] and df["snr"].iloc[1] == 42.0
+    assert set(df["reduced"]) == {"ok"} and set(df["query"]) == {"spectra"}
+    with pytest.raises(NotADirectoryError):
+        ha.scan_directory(tmp_path / "missing")
+
+
+def test_estimate_snr_close_to_truth():
+    wave = LAM
+    for snr in (30.0, 100.0):
+        rng = np.random.default_rng(3)
+        flux = 1000.0 * (1 + rng.normal(0, 1 / snr, wave.size))
+        est = ha.estimate_snr(wave, flux, (5450.0, 5550.0))
+        assert 0.7 * snr < est < 1.4 * snr
+    assert np.isnan(ha.estimate_snr(wave, np.ones(wave.size), (100.0, 200.0)))
+
+
+def test_compute_snr_header_vs_estimate(fake_archive):
+    df = ha.load_overview()
+    obs = ha.run_query(df, ha.Query("prog", 10))
+    out = ha.compute_snr(obs)
+    by = out.set_index("unseq")
+    assert by.loc[1001, "snr"] == 55.0 and by.loc[1001, "snr_src"] == "header"
+    assert by.loc[1002, "snr_src"] == "estimate" and by.loc[1002, "snr"] > 10
+    assert np.isnan(by.loc[1003, "snr"])
+    again = ha.run_query(df, ha.Query("prog", 10)).set_index("unseq")   # now served from the cache
+    assert again.loc[1001, "snr"] == 55.0
+
+
+def test_reduced_status_and_copy(fake_archive, tmp_path):
+    df = ha.load_overview()
+    obs = ha.run_queries(df, [ha.Query("prog", 10)])
+    assert ha.reduced_status(obs).tolist() == ["ok", "ok", "missing"]
+    out = tmp_path / "out"
+    lists = ha.save_lists(obs, out, product="merged")
+    st = ha.copy_observations(obs, out, "merged")
+    assert st["status"].value_counts().to_dict() == {"copied": 2, "missing": 1}
+    assert len(list((out / "prog_10").glob("*.fits"))) == 2 and lists[0].is_file()
+    prov = json.loads((out / "prog_10" / "provenance.json").read_text())
+    assert prov[0]["product"] == "merged" and prov[0]["n_observations"] == 3
+    assert prov[0]["query"]["value"] == 10 and prov[0]["tool"] == "hermes-xplorer"
+    assert ha.copy_observations(obs, out, "merged")["status"].value_counts().to_dict() == {"exists": 2, "missing": 1}
+    dry = ha.copy_observations(obs, tmp_path / "other", "merged", dry_run=True)
+    assert "would copy" in set(dry["status"]) and not (tmp_path / "other").exists()

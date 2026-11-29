@@ -2,18 +2,34 @@
 """Continuum normalisation of HERMES spectra: algorithms and an interactive window.
 
 The continuum is a smooth curve through "anchor" points. Anchors can be found
-automatically (iterative, clipping absorption lines) and then edited by hand:
-left click adds an anchor, right click removes the nearest one.
+automatically (iterative, clipping absorption lines, skipping masked regions such
+as telluric bands and Balmer lines) and then edited by hand: left click adds an
+anchor, right click removes the nearest one, and ranges can be masked by dragging.
+A continuum can be saved as a small JSON "template" and reused on other spectra.
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 
+from . import __version__
+
 KINDS = ("pchip", "spline", "linear")
+
+# Regions the continuum fit should not follow (air wavelengths, Angstrom)
+TELLURIC_BANDS = [(6270.0, 6330.0), (6860.0, 6945.0), (7160.0, 7350.0),
+                  (7590.0, 7700.0), (8100.0, 8370.0), (8900.0, 9010.0)]
+BALMER_CENTRES = [(6562.80, 60.0), (4861.33, 45.0), (4340.47, 40.0), (4101.74, 35.0),
+                  (3970.07, 30.0)]                       # (centre, half-width)
+BALMER_MASKS = [(c - h, c + h) for c, h in BALMER_CENTRES]
+
+DEFAULT_PARAMS = {"window": 80.0, "percentile": 85.0, "kind": "pchip", "blue_window": 25.0,
+                  "telluric": True, "balmer": True, "user_masks": [], "template_x": None}
 
 
 # ----------------------------------------------------------------------------
@@ -44,9 +60,29 @@ def continuum_from_anchors(wave, anchors, kind="pchip"):
     return c
 
 
-def _adaptive_edges(w, fs, window, min_window=10.0, max_change=0.25):
-    """Window edges of width `window`, split in halves where the flux changes fast
-    (steep blue end of the spectrum), down to `min_window` Angstrom."""
+def mask_ranges(params) -> list[tuple[float, float]]:
+    """All (lo, hi) ranges to avoid, from the telluric/Balmer switches and user masks."""
+    out = []
+    if params.get("telluric"):
+        out += TELLURIC_BANDS
+    if params.get("balmer"):
+        out += BALMER_MASKS
+    out += [tuple(m) for m in params.get("user_masks", [])]
+    return out
+
+
+def pixel_mask(wave, ranges) -> np.ndarray:
+    """True where `wave` falls inside any (lo, hi) range."""
+    m = np.zeros(np.shape(wave), bool)
+    for lo, hi in ranges or []:
+        m |= (wave >= lo) & (wave <= hi)
+    return m
+
+
+def _adaptive_edges(w, fs, window, min_window=10.0, max_change=0.25,
+                    blue_window=None, blue_cut=4300.0):
+    """Window edges of width `window` (`blue_window` below `blue_cut`), split in halves
+    where the flux changes fast (steep blue end), down to `min_window` Angstrom."""
     def level(a, b):
         sel = (w >= a) & (w < b)
         return np.percentile(fs[sel], 85) if sel.sum() > 10 else None
@@ -61,36 +97,49 @@ def _adaptive_edges(w, fs, window, min_window=10.0, max_change=0.25):
         else:
             out.append(a)
 
-    for a in np.arange(w.min(), w.max(), window):
-        split(a, a + window)
+    a = w.min()
+    while a < w.max():
+        step = blue_window if (blue_window and a < blue_cut) else window
+        split(a, a + step)
+        a += step
     out.append(w.max() + 1e-6)
     return np.array(out)
 
 
-def auto_anchors(wave, flux, window=80.0, percentile=85.0, niter=6,
-                 lo_sigma=1.5, hi_sigma=3.0, kind="pchip", smooth=31):
-    """Anchors from an iterative upper-envelope fit.
-
-    The spectrum is cut in windows of `window` Angstrom. Each window starts with
-    a high percentile of the smoothed flux. Then, `niter` times: build the
-    continuum, reject pixels that lie more than `lo_sigma` below it
-    (absorption lines) or `hi_sigma` above it (cosmics, emission), and
-    re-estimate each anchor as the median of the surviving pixels.
-    """
+def _prep(wave, flux, smooth):
     from scipy.ndimage import median_filter
     wave = np.asarray(wave, float)
     flux = np.asarray(flux, float)
     ok = np.isfinite(wave) & np.isfinite(flux)
     w, f = wave[ok], flux[ok]
     if w.size < 100:
+        return None
+    return w, f, median_filter(f, size=smooth, mode="nearest")
+
+
+def auto_anchors(wave, flux, window=80.0, percentile=85.0, niter=6,
+                 lo_sigma=1.5, hi_sigma=3.0, kind="pchip", smooth=31,
+                 masks=None, blue_window=25.0, blue_cut=4300.0):
+    """Anchors from an iterative upper-envelope fit.
+
+    The spectrum is cut in windows of `window` Angstrom (`blue_window` below
+    `blue_cut`, where the signal changes fast). Each window starts with a high
+    percentile of the smoothed flux. Then, `niter` times: build the continuum,
+    reject pixels that lie more than `lo_sigma` below it (absorption lines) or
+    `hi_sigma` above it (cosmics, emission), and re-estimate each anchor as the
+    median of the surviving pixels. Pixels inside `masks` (list of (lo, hi)) are
+    never used, so no anchor sits on a telluric band or a Balmer line.
+    """
+    pre = _prep(wave, flux, smooth)
+    if pre is None:
         return []
-    fs = median_filter(f, size=smooth, mode="nearest")
-    edges = _adaptive_edges(w, fs, window)
+    w, f, fs = pre
+    masked = pixel_mask(w, masks)
+    edges = _adaptive_edges(w, fs, window, blue_window=blue_window, blue_cut=blue_cut)
     idx = np.digitize(w, edges) - 1
     groups = [np.where(idx == k)[0] for k in range(len(edges))]
     groups = [g for g in groups if g.size >= 20]
-    keep = np.ones(w.size, bool)
-
+    keep = ~masked
     prev: dict[int, tuple[float, float]] = {}
 
     def make(first):
@@ -110,9 +159,55 @@ def auto_anchors(wave, flux, window=80.0, percentile=85.0, niter=6,
         c = continuum_from_anchors(w, anchors, kind)
         r = fs / c - 1.0
         s = 1.4826 * np.median(np.abs(r[keep] - np.median(r[keep]))) or 1e-3
-        keep = (r > -lo_sigma * s) & (r < hi_sigma * s)
+        keep = (r > -lo_sigma * s) & (r < hi_sigma * s) & ~masked
         anchors = make(False)
     return anchors
+
+
+def anchors_from_positions(wave, flux, xs, masks=None, halfwidth=None, percentile=85.0,
+                           niter=4, lo_sigma=1.5, hi_sigma=3.0, kind="pchip", smooth=31):
+    """Re-estimate the flux level of anchors placed at known wavelengths `xs`.
+
+    Used to reuse a continuum template on another spectrum of the same kind: the
+    positions are kept, the levels are measured again (robustly, away from lines).
+    """
+    pre = _prep(wave, flux, smooth)
+    xs = sorted(float(x) for x in xs)
+    if pre is None or len(xs) < 2:
+        return []
+    w, f, fs = pre
+    masked = pixel_mask(w, masks)
+    hw = halfwidth or max(5.0, float(np.median(np.diff(xs))) / 2)
+    groups = [np.where((np.abs(w - x) <= hw) & ~masked)[0] for x in xs]
+    keep = ~masked
+    anchors = []
+    for x, g in zip(xs, groups):
+        if g.size >= 10:
+            anchors.append((x, float(np.percentile(fs[g], percentile))))
+    for _ in range(niter):
+        if len(anchors) < 2:
+            break
+        c = continuum_from_anchors(w, anchors, kind)
+        r = fs / c - 1.0
+        s = 1.4826 * np.median(np.abs(r[keep] - np.median(r[keep]))) or 1e-3
+        keep = (r > -lo_sigma * s) & (r < hi_sigma * s) & ~masked
+        anchors = []
+        for x, g in zip(xs, groups):
+            sel = g[keep[g]]
+            if sel.size >= 10:
+                anchors.append((x, float(np.median(fs[sel]))))
+    return anchors
+
+
+def compute_anchors(wave, flux, params):
+    """Anchors for one spectrum from a params dict (see DEFAULT_PARAMS)."""
+    p = {**DEFAULT_PARAMS, **params}
+    masks = mask_ranges(p)
+    if p.get("template_x"):
+        return anchors_from_positions(wave, flux, p["template_x"], masks=masks,
+                                      percentile=float(p["percentile"]), kind=p["kind"])
+    return auto_anchors(wave, flux, window=float(p["window"]), percentile=float(p["percentile"]),
+                        kind=p["kind"], masks=masks, blue_window=float(p["blue_window"]))
 
 
 def normalise(wave, flux, anchors, kind="pchip"):
@@ -120,6 +215,34 @@ def normalise(wave, flux, anchors, kind="pchip"):
     c = continuum_from_anchors(wave, anchors, kind)
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.where(c > 0, flux / c, np.nan), c
+
+
+# ----------------------------------------------------------------------------
+# Continuum templates / provenance (JSON next to each normalised file)
+# ----------------------------------------------------------------------------
+def sidecar_path(fits_path) -> Path:
+    return Path(fits_path).with_suffix(".json")
+
+
+def save_sidecar(path, anchors, params, source=None, quality=None):
+    """Write the continuum (anchors, curve type, masks, parameters) as JSON."""
+    p = {k: v for k, v in {**DEFAULT_PARAMS, **params}.items() if k != "template_x"}
+    p["user_masks"] = [list(m) for m in p["user_masks"]]
+    rec = {"tool": "hermes-xplorer", "version": __version__,
+           "created": dt.datetime.now().isoformat(timespec="seconds"),
+           "source": str(source) if source else None, "kind": p["kind"], "params": p,
+           "anchors": [[float(x), float(y)] for x, y in sorted(anchors)], "quality": quality}
+    Path(path).write_text(json.dumps(rec, indent=1))
+
+
+def load_template(path) -> dict:
+    """Params for compute_anchors from a saved continuum JSON: its anchor positions,
+    curve type, percentile and masks (levels are re-measured on the new spectrum)."""
+    rec = json.loads(Path(path).read_text())
+    p = {**DEFAULT_PARAMS, **rec.get("params", {})}
+    p["kind"] = rec.get("kind", p["kind"])
+    p["template_x"] = [a[0] for a in rec["anchors"]]
+    return p
 
 
 # ----------------------------------------------------------------------------
@@ -142,27 +265,48 @@ class NormalizeWindow(tk.Toplevel):
         self.apply_cb, self.batch, self.result, self.on_finish = apply_cb, batch, None, on_finish
         self.label, self.w, self.f, self.path = label, w, f, path
         self.title(f"Normalise: {label}" + (f"   [{batch}]" if batch else ""))
-        self.geometry("1100x760")
+        self.geometry("1320x780")
         self.anchors: list[tuple[float, float]] = []
         self.history: list[list] = []
-        params = params or {}
+        params = {**DEFAULT_PARAMS, **(params or {})}
         self.norm = None
+        self.template_x = params.get("template_x")     # anchor positions of a loaded template
+        self.user_masks: list[tuple[float, float]] = [tuple(m) for m in params.get("user_masks", [])]
+        self._mask_artists: list = []
 
         bar = ttk.Frame(self, padding=4)
         bar.pack(fill="x")
-        self.window = tk.StringVar(value=str(params.get("window", 80)))
-        self.pct = tk.StringVar(value=str(params.get("percentile", 85)))
-        self.kind = tk.StringVar(value=params.get("kind", "pchip"))
-        for lab, var in (("window (Å)", self.window), ("percentile", self.pct)):
+        self.window = tk.StringVar(value=str(params["window"]))
+        self.pct = tk.StringVar(value=str(params["percentile"]))
+        self.kind = tk.StringVar(value=params["kind"])
+        self.blue = tk.StringVar(value=str(params["blue_window"]))
+        self.telluric = tk.BooleanVar(value=bool(params["telluric"]))
+        self.balmer = tk.BooleanVar(value=bool(params["balmer"]))
+        self.mask_mode = tk.BooleanVar(value=False)
+        for lab, var in (("window (Å)", self.window), ("blue window", self.blue),
+                         ("percentile", self.pct)):
             ttk.Label(bar, text=lab).pack(side="left", padx=(6, 2))
             ttk.Entry(bar, textvariable=var, width=6).pack(side="left")
         ttk.Label(bar, text="curve").pack(side="left", padx=(8, 2))
         cb = ttk.Combobox(bar, textvariable=self.kind, values=KINDS, width=8, state="readonly")
         cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda _e: self._update())
-        ttk.Button(bar, text="Auto anchors", command=self.auto).pack(side="left", padx=8)
+        ttk.Button(bar, text="Auto anchors", command=self._auto_button).pack(side="left", padx=8)
         ttk.Button(bar, text="Undo", command=self.undo).pack(side="left")
         ttk.Button(bar, text="Clear anchors", command=self.clear).pack(side="left", padx=4)
+
+        bar3 = ttk.Frame(self, padding=(4, 0))
+        bar3.pack(fill="x")
+        ttk.Checkbutton(bar3, text="Skip telluric bands", variable=self.telluric,
+                        command=self._draw_masks).pack(side="left", padx=4)
+        ttk.Checkbutton(bar3, text="Skip Balmer lines", variable=self.balmer,
+                        command=self._draw_masks).pack(side="left", padx=4)
+        ttk.Checkbutton(bar3, text="Mask a range (drag on the spectrum)", variable=self.mask_mode,
+                        command=self._toggle_mask_mode).pack(side="left", padx=8)
+        ttk.Button(bar3, text="Clear my masks", command=self._clear_masks).pack(side="left")
+        ttk.Button(bar3, text="Save template…", command=self.save_template).pack(side="left", padx=(16, 4))
+        ttk.Button(bar3, text="Load template…", command=self.load_template_dialog).pack(side="left")
+        ttk.Label(bar3, text="(press Auto anchors after changing masks)").pack(side="left", padx=10)
 
         bar2 = ttk.Frame(self, padding=(4, 0))
         bar2.pack(fill="x")
@@ -202,6 +346,87 @@ class NormalizeWindow(tk.Toplevel):
         self.ax2.set_ylim(0, 1.3)
         self.fig.tight_layout()
         self.canvas.mpl_connect("button_press_event", self._click)
+        from matplotlib.widgets import SpanSelector
+        try:
+            self.span = SpanSelector(self.ax1, self._on_span, "horizontal",
+                                     props=dict(alpha=0.2, facecolor="tab:red"))
+        except TypeError:                                   # older matplotlib
+            self.span = SpanSelector(self.ax1, self._on_span, "horizontal",
+                                     rectprops=dict(alpha=0.2, facecolor="tab:red"))
+        self.span.set_active(False)
+        self._draw_masks()
+        self.auto()
+
+    # -- masks, templates ----------------------------------------------------
+    def current_params(self) -> dict:
+        """Parameters now in force (for the sidecar file and for reuse)."""
+        try:
+            window, pct, blue = float(self.window.get()), float(self.pct.get()), float(self.blue.get())
+        except ValueError:
+            window, pct, blue = (DEFAULT_PARAMS[k] for k in ("window", "percentile", "blue_window"))
+        return {"window": window, "percentile": pct, "blue_window": blue, "kind": self.kind.get(),
+                "telluric": self.telluric.get(), "balmer": self.balmer.get(),
+                "user_masks": [list(m) for m in self.user_masks], "template_x": self.template_x}
+
+    def all_masks(self):
+        return mask_ranges(self.current_params())
+
+    def _toggle_mask_mode(self):
+        self.span.set_active(self.mask_mode.get())
+
+    def _on_span(self, lo, hi):
+        if hi - lo > 0.5:
+            self.user_masks.append((float(lo), float(hi)))
+            self._draw_masks()
+
+    def _clear_masks(self):
+        self.user_masks.clear()
+        self._draw_masks()
+
+    def _draw_masks(self):
+        for a in self._mask_artists:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._mask_artists = []
+        groups = ((TELLURIC_BANDS if self.telluric.get() else [], "tab:orange", 0.15),
+                  (BALMER_MASKS if self.balmer.get() else [], "tab:blue", 0.12),
+                  (self.user_masks, "tab:red", 0.18))
+        for ranges, color, alpha in groups:
+            for lo, hi in ranges:
+                for ax in (self.ax1, self.ax2):
+                    self._mask_artists.append(ax.axvspan(lo, hi, color=color, alpha=alpha, lw=0, zorder=0))
+        self.canvas.draw_idle()
+
+    def save_template(self):
+        if len(self.anchors) < 2:
+            messagebox.showinfo("Normalise", "Place at least two anchors first.", parent=self)
+            return
+        f = filedialog.asksaveasfilename(initialfile="continuum_template.json", parent=self,
+                                         defaultextension=".json", filetypes=[("JSON", "*.json")])
+        if f:
+            save_sidecar(f, self.anchors, self.current_params(), self.path)
+
+    def load_template_dialog(self):
+        f = filedialog.askopenfilename(parent=self, filetypes=[("JSON", "*.json")],
+                                       title="Continuum template")
+        if not f:
+            return
+        try:
+            p = load_template(f)
+        except Exception as e:
+            messagebox.showerror("Normalise", f"Not a continuum template: {e}", parent=self)
+            return
+        self.window.set(str(p["window"]))
+        self.pct.set(str(p["percentile"]))
+        self.blue.set(str(p["blue_window"]))
+        self.kind.set(p["kind"])
+        self.telluric.set(bool(p["telluric"]))
+        self.balmer.set(bool(p["balmer"]))
+        self.user_masks = [tuple(m) for m in p["user_masks"]]
+        self.template_x = p["template_x"]
+        self._draw_masks()
         self.auto()
 
     # -- editing ------------------------------------------------------------
@@ -218,18 +443,24 @@ class NormalizeWindow(tk.Toplevel):
         self.anchors = []
         self._update()
 
-    def auto(self):
+    def auto(self, from_button=True):
+        """Place anchors automatically (at the template positions if one is loaded)."""
         try:
-            win, pct = float(self.window.get()), float(self.pct.get())
+            float(self.window.get()), float(self.pct.get()), float(self.blue.get())
         except ValueError:
-            messagebox.showerror("Normalise", "Window and percentile must be numbers.")
+            messagebox.showerror("Normalise", "Window, blue window and percentile must be numbers.", parent=self)
             return
         self._push()
-        self.anchors = auto_anchors(self.w, self.f, window=win, percentile=pct, kind=self.kind.get())
+        self.anchors = compute_anchors(self.w, self.f, self.current_params())
         self._update()
 
+    def _auto_button(self):
+        self.template_x = None          # the button means "automatic": drop any loaded template
+        self.auto()
+
     def _click(self, ev):
-        if ev.inaxes not in (self.ax1, self.ax2) or self.toolbar.mode != "" or ev.xdata is None:
+        if (ev.inaxes not in (self.ax1, self.ax2) or self.toolbar.mode != "" or ev.xdata is None
+                or self.mask_mode.get()):
             return
         self._push()
         if ev.button == 1:
@@ -295,6 +526,8 @@ class NormalizeWindow(tk.Toplevel):
         if not f:
             return
         save_normalised(f, self.w, self.norm, self.path, self.anchors, self.kind.get())
+        save_sidecar(sidecar_path(f), self.anchors, self.current_params(), self.path,
+                     quality_metrics(self.w, self.norm))
 
 
 def quality_metrics(wave, nflux, window=(5400.0, 5600.0)):
@@ -307,7 +540,7 @@ def quality_metrics(wave, nflux, window=(5400.0, 5600.0)):
     return {"median_cont": med, "rms_cont": float(1.4826 * np.median(np.abs(y - med)))}
 
 
-def diagnostic_figure(wave, flux, nflux, cont, anchors, title=""):
+def diagnostic_figure(wave, flux, nflux, cont, anchors, title="", masks=None):
     """Static figure: flux + continuum + anchors above, normalised spectrum below."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -320,6 +553,9 @@ def diagnostic_figure(wave, flux, nflux, cont, anchors, title=""):
     if len(anchors):
         a = sorted(anchors)
         a1.plot([p[0] for p in a], [p[1] for p in a], "o", color="tab:red", mfc="none", ms=5)
+    for lo, hi in masks or []:
+        a1.axvspan(lo, hi, color="0.5", alpha=0.12, lw=0)
+        a2.axvspan(lo, hi, color="0.5", alpha=0.12, lw=0)
     fin = flux[np.isfinite(flux)]
     y0, y1 = np.percentile(fin, [0.5, 99.8])
     a1.set_ylim(y0 - 0.05 * (y1 - y0), y1 + 0.05 * (y1 - y0))
@@ -343,7 +579,7 @@ def save_normalised(out, wave, nflux, src_path=None, anchors=(), kind="pchip"):
         from astropy.io import fits
         with fits.open(src_path) as h:
             hdr = h[0].header.copy()
-        hdr["HISTORY"] = f"Continuum-normalised with hermes_norm ({kind}, {len(anchors)} anchors)"
+        hdr["HISTORY"] = f"Continuum-normalised with hermes_xplorer.norm ({kind}, {len(anchors)} anchors)"
         fits.PrimaryHDU(np.asarray(nflux, dtype="f8"), header=hdr).writeto(out, overwrite=True)
     else:
         np.savetxt(out.with_suffix(".txt") if out.suffix.lower() == ".fits" else out,
@@ -356,24 +592,27 @@ def save_normalised(out, wave, nflux, src_path=None, anchors=(), kind="pchip"):
 # ----------------------------------------------------------------------------
 def batch_paths(row, outdir):
     """(normalised FITS, diagnostic PNG) paths for an observation row."""
-    import hermes_archive as ha
+    from . import archive as ha
     lp = ha._local_path(row)
     stem = lp.stem if lp is not None else ha.product_paths(row, "merged")[0].stem
     d = Path(outdir).expanduser() / row["query"] / "normalised"
     return d / f"{stem}_norm.fits", d / "diagnostics" / f"{stem}_norm.png"
 
 
-def normalise_and_save(row, path, w, f, anchors, kind, outdir, save_diag=True):
-    """Write the normalised FITS (+ diagnostic PNG); returns a summary dict."""
+def normalise_and_save(row, path, w, f, anchors, kind, outdir, save_diag=True, params=None):
+    """Write the normalised FITS, its continuum JSON (+ diagnostic PNG); returns a summary dict."""
     nf, c = normalise(w, f, anchors, kind)
     fits_out, png_out = batch_paths(row, outdir)
     fits_out.parent.mkdir(parents=True, exist_ok=True)
     save_normalised(fits_out, w, nf, path, anchors, kind)
     if save_diag:
         png_out.parent.mkdir(parents=True, exist_ok=True)
-        fig = diagnostic_figure(w, f, nf, c, anchors, f"{row['unseq']} {row['object']} {str(row['date-avg'])[:10]}")
+        fig = diagnostic_figure(w, f, nf, c, anchors,
+                                f"{row['unseq']} {row['object']} {str(row['date-avg'])[:10]}",
+                                masks=mask_ranges(params or {}))
         fig.savefig(png_out, dpi=110)
     q = quality_metrics(w, nf)
+    save_sidecar(sidecar_path(fits_out), anchors, {**(params or {}), "kind": kind}, path, q)
     return {"query": row["query"], "unseq": int(row["unseq"]), "object": row["object"],
             "n_anchors": len(anchors), "kind": kind, **q,
             "flag": "check" if abs(q["median_cont"] - 1) > 0.02 else "", "file": fits_out.name}
@@ -418,12 +657,29 @@ class BatchNormalizeDialog(tk.Toplevel):
         ttk.Label(f, text="curve").grid(row=3, column=4, sticky="e", pady=(8, 0))
         ttk.Combobox(f, textvariable=self.kind, values=KINDS, width=8, state="readonly").grid(
             row=3, column=5, pady=(8, 0))
+        self.blue = tk.StringVar(value=str(DEFAULT_PARAMS["blue_window"]))
+        self.telluric = tk.BooleanVar(value=True)
+        self.balmer = tk.BooleanVar(value=True)
+        ttk.Label(f, text="blue window (Å)").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        ttk.Entry(f, textvariable=self.blue, width=6).grid(row=4, column=1, pady=(6, 0))
+        ttk.Checkbutton(f, text="Skip telluric bands", variable=self.telluric).grid(
+            row=4, column=2, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(f, text="Skip Balmer lines", variable=self.balmer).grid(
+            row=4, column=4, columnspan=2, sticky="w", pady=(6, 0))
+        self.template = None
+        self.template_text = tk.StringVar(value="Continuum: automatic")
+        ttk.Button(f, text="Use a continuum template…", command=self._pick_template).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Button(f, text="Automatic", command=self._clear_template).grid(
+            row=5, column=2, sticky="w", pady=(6, 0))
+        ttk.Label(f, textvariable=self.template_text).grid(row=5, column=3, columnspan=3,
+                                                           sticky="w", pady=(6, 0))
         self.diag = tk.BooleanVar(value=True)
         self.skip_existing = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Save diagnostic plots (PNG)", variable=self.diag).grid(
-            row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+            row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
         ttk.Checkbutton(f, text="Skip files already normalised", variable=self.skip_existing).grid(
-            row=4, column=3, columnspan=3, sticky="w", pady=(8, 0))
+            row=6, column=3, columnspan=3, sticky="w", pady=(8, 0))
 
         bar = ttk.Frame(self, padding=(10, 0))
         bar.pack(fill="x")
@@ -446,8 +702,31 @@ class BatchNormalizeDialog(tk.Toplevel):
         self.log.configure(state="disabled")
 
     def _params(self):
-        return {"window": float(self.window.get()), "percentile": float(self.pct.get()),
-                "kind": self.kind.get()}
+        p = {"window": float(self.window.get()), "percentile": float(self.pct.get()),
+             "blue_window": float(self.blue.get()), "kind": self.kind.get(),
+             "telluric": self.telluric.get(), "balmer": self.balmer.get(), "user_masks": [],
+             "template_x": None}
+        if self.template:                       # a template brings its own positions, curve and masks
+            p.update({k: self.template[k] for k in ("kind", "telluric", "balmer", "user_masks",
+                                                    "template_x", "percentile")})
+        return p
+
+    def _pick_template(self):
+        f = filedialog.askopenfilename(parent=self, filetypes=[("JSON", "*.json")],
+                                       title="Continuum template (saved from the normalisation tool)")
+        if not f:
+            return
+        try:
+            self.template = load_template(f)
+            self.template_path = f
+            self.template_text.set(f"Continuum: template {Path(f).name} "
+                                   f"({len(self.template['template_x'])} anchors)")
+        except Exception as e:
+            messagebox.showerror("Batch", f"Not a continuum template: {e}", parent=self)
+
+    def _clear_template(self):
+        self.template, self.template_path = None, None
+        self.template_text.set("Continuum: automatic")
 
     def _cancel(self):
         self.cancel = True
@@ -455,7 +734,7 @@ class BatchNormalizeDialog(tk.Toplevel):
 
     def _load(self, row):
         """(path, w, f, skip_reason)"""
-        import hermes_archive as ha
+        from . import archive as ha
         fits_out, _ = batch_paths(row, self.outdir)
         if self.do_skip and fits_out.is_file():
             return None, None, None, "already normalised"
@@ -476,10 +755,10 @@ class BatchNormalizeDialog(tk.Toplevel):
         try:
             self.p = self._params()
         except ValueError:
-            messagebox.showerror("Batch", "Window and percentile must be numbers.", parent=self)
+            messagebox.showerror("Batch", "Window, blue window and percentile must be numbers.", parent=self)
             return
         self.do_diag, self.do_skip = self.diag.get(), self.skip_existing.get()  # worker threads must not touch Tk
-        self.running, self.cancel = True, False
+        self.running, self.cancel, self._started = True, False, True
         self.b_start.configure(state="disabled")
         self.b_cancel.configure(state="normal")
         self.prog.configure(value=0)
@@ -503,12 +782,11 @@ class BatchNormalizeDialog(tk.Toplevel):
                 if why:
                     self.q.put(("say", f"{row['unseq']} {row['object']}: skipped ({why})"))
                 else:
-                    anchors = auto_anchors(w, f, window=self.p["window"],
-                                           percentile=self.p["percentile"], kind=self.p["kind"])
+                    anchors = compute_anchors(w, f, self.p)
                     if len(anchors) < 2:
                         raise ValueError("could not place anchors")
                     rec = normalise_and_save(row, path, w, f, anchors, self.p["kind"],
-                                             self.outdir, self.do_diag)
+                                             self.outdir, self.do_diag, self.p)
                     self.q.put(("rec", (row, rec)))
             except Exception as e:
                 self.q.put(("say", f"{row['unseq']} {row['object']}: ERROR {e}"))
@@ -555,7 +833,7 @@ class BatchNormalizeDialog(tk.Toplevel):
         try:
             if res in ("accept", "blind"):
                 rec = normalise_and_save(row, path, w, f, win.anchors, win.kind.get(),
-                                         self.outdir, self.do_diag)
+                                         self.outdir, self.do_diag, win.current_params())
                 self._record(row, rec)
             elif res == "skip":
                 self._say(f"{row['unseq']} {row['object']}: skipped by you")
@@ -603,6 +881,14 @@ class BatchNormalizeDialog(tk.Toplevel):
                 old = pd.read_csv(f)
                 new = pd.concat([old[~old["unseq"].isin(new["unseq"])], new])
             new.sort_values("unseq").to_csv(f, index=False)
+        if getattr(self, "_started", False):
+            from .archive import write_provenance
+            for query in {r["query"] for r in self.summary}:
+                write_provenance(Path(self.outdir).expanduser() / query / "normalised", {
+                    "action": "normalise", "mode": self.mode.get(), "params": self.p,
+                    "template": getattr(self, "template_path", None),
+                    "n_normalised": sum(1 for r in self.summary if r["query"] == query)})
+            self._started = False
         n = len(self.summary)
         flagged = sum(1 for r in self.summary if r["flag"])
         self._say(f"Done: {n} normalised, {flagged} flagged 'check' (continuum median off by >2%). "

@@ -2,7 +2,7 @@
 """Line preview for OB stars: small velocity-space panels around key lines.
 
 Wavelengths are in air (HERMES spectra are air wavelengths) and the spectra are
-shown in the observer frame (no barycentric or radial-velocity correction).
+shown in the barycentric frame (the pipeline has already applied BVCOR); no stellar radial-velocity correction.
 """
 from __future__ import annotations
 
@@ -100,9 +100,9 @@ class LinePreviewWindow(tk.Toplevel):
         ttk.Button(bar2, text="Redraw", command=self.redraw).pack(side="left", padx=8)
         ttk.Button(bar2, text="Refresh spectra", command=self.redraw).pack(side="left")
         ttk.Button(bar2, text="Save figure…", command=self.save_figure).pack(side="left", padx=6)
-        ttk.Label(bar2, text="Air wavelengths, observer frame. Spectra not normalised with the "
-                             "normalisation tool are flattened locally around each line.").pack(
-            side="left", padx=12)
+        ttk.Label(self, text="Air wavelengths, barycentric frame (no stellar RV correction). Spectra not normalised "
+                             "with the normalisation tool are flattened locally around each line.",
+                  padding=(10, 0, 0, 2)).pack(fill="x")
 
         self.fig = Figure(figsize=(12, 8))
         self.canvas = FigureCanvasTkAgg(self.fig, master=self)

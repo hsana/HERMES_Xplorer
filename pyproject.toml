@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-xplorer"
+version = "0.2.0"
+description = "Query the Mercator/HERMES archive; plot, normalise and compare spectra."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy", "pandas", "pyarrow", "scipy", "astropy", "matplotlib"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+hermes-xplorer = "hermes_xplorer.gui:main"
+hermes-archive = "hermes_xplorer.archive:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

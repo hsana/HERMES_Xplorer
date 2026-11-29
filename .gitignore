@@ -4,3 +4,8 @@ results/
 __pycache__/
 .ipynb_checkpoints/
 .DS_Store
+*.parquet
+*.egg-info/
+build/
+dist/
+.pytest_cache/

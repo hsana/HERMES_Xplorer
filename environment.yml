@@ -5,9 +5,11 @@ dependencies:
   - python=3.12
   - numpy
   - pandas
-  - astropy
-  - astroquery
+  - pyarrow
   - scipy
+  - astropy
   - matplotlib
-  - tqdm
-  - jupyterlab
+  - pytest
+  - pip
+  - pip:
+      - -e .

@@ -12,10 +12,10 @@ HermesFullDataOverview.tsv. Three kinds of query are supported, alone or mixed:
 
 Command line examples
 ---------------------
-  python hermes_archive.py -t "BD+39 4926" -t HD148937
-  python hermes_archive.py -c "341.5468 40.1073" -r 20
-  python hermes_archive.py -p 10 -p 23 --copy -o ~/HERMES_data
-  python hermes_archive.py -l queries.txt --copy --product merged
+  hermes-archive -t "BD+39 4926" -t HD148937
+  hermes-archive -c "341.5468 40.1073" -r 20
+  hermes-archive -p 10 -p 23 --copy -o ~/HERMES_data
+  hermes-archive -l queries.txt --copy --product merged
 
 Query file: one query per line; "#" starts a comment.
   BD+39 4926            -> target name
@@ -23,11 +23,14 @@ Query file: one query per line; "#" starts a comment.
   22:46:11.2 +40:06:26  -> coordinates (sexagesimal)
   prog:10  (or p10)     -> program ID
 
-Run without arguments (or with --gui) to open the GUI (hermes_gui.py).
+Run without arguments (or with --gui) to open the GUI (hermes-xplorer).
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import json
+import os
 import re
 import shutil
 import sys
@@ -41,10 +44,12 @@ from typing import Callable, Iterable
 import numpy as np
 import pandas as pd
 
+from . import __version__
+
 ARCHIVE = Path("/STER/mercator/hermes")
 OVERVIEW_NAME = "HermesFullDataOverview.tsv"
-LOCAL_OVERVIEW = Path(__file__).resolve().parent.parent / "data" / OVERVIEW_NAME
-SESAME_URL = "https://vizier.cfa.harvard.edu/viz-bin/nph-sesame/-oI/SNV?{name}"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LOCAL_OVERVIEW = REPO_ROOT / "data" / OVERVIEW_NAME
 
 COLUMNS = ["unseq", "prog_id", "obsmode", "bvcor", "observer", "object", "ra",
            "dec", "bjd", "exptime", "pmtotal", "date-avg", "airmass", "filename"]
@@ -52,7 +57,11 @@ SHOW_COLUMNS = ["unseq", "date-avg", "object", "prog_id", "obsmode", "exptime",
                 "airmass", "snr", "snr_src", "reduced", "bjd", "bvcor", "observer", "night"]
 SNR_KEY = "SNR65"                      # header keyword written by the pipeline (order 65, ~5450 A)
 SNR_WINDOW = (5450.0, 5550.0)          # Angstrom, region of the fallback estimate when it is absent
-SNR_CACHE_DIR = Path.home() / ".cache" / "hermes"
+# Caches live outside the repository (never committed): the parsed overview table,
+# S/N values and resolved target names.
+CACHE_DIR = Path(os.environ.get("HERMES_CACHE", Path.home() / ".cache" / "hermes"))
+SESAME_URLS = ["https://vizier.cfa.harvard.edu/viz-bin/nph-sesame/-oI/SNV?{name}",   # Harvard/CfA mirror
+               "https://cds.unistra.fr/cgi-bin/nph-sesame/-oI/SNV?{name}"]            # CDS fallback
 
 # Overview entries that are not science exposures
 CALIBRATION_NAMES = {"CALIBRATION", "NONE", "BIAS", "FLAT", "FF", "TH", "TECH",
@@ -83,9 +92,8 @@ def find_overview(path: str | Path | None = None) -> Path:
                             + ", ".join(map(str, candidates)))
 
 
-def load_overview(path: str | Path | None = None) -> pd.DataFrame:
-    """Read the overview and add the `night` and `science` columns."""
-    f = find_overview(path)
+def _parse_overview(f: Path) -> pd.DataFrame:
+    """Read the TSV and add the `night`, `_norm` and `science` columns."""
     df = pd.read_csv(f, sep="\t", comment="#", header=None, names=COLUMNS,
                      dtype={"object": str, "observer": str, "obsmode": str,
                             "date-avg": str, "filename": str},
@@ -97,8 +105,75 @@ def load_overview(path: str | Path | None = None) -> pd.DataFrame:
     df["_norm"] = norm
     df["science"] = (df["unseq"] > 0) & ~norm.isin(CALIBRATION_NAMES) \
         & df["obsmode"].str.contains("OBJ", na=False)
-    df.attrs["source"] = str(f)
     return df
+
+
+def _overview_cache_files() -> tuple[Path, Path]:
+    return CACHE_DIR / "overview.parquet", CACHE_DIR / "overview_meta.json"
+
+
+def _iso(t: float) -> str:
+    return dt.datetime.fromtimestamp(t).isoformat(timespec="seconds")
+
+
+def load_overview(path: str | Path | None = None, refresh: bool = False) -> pd.DataFrame:
+    """The overview table, from a parquet cache when possible.
+
+    The cache (~/.cache/hermes/overview.parquet, outside the repository) is used
+    whenever it was built from the same source file; `refresh=True` rebuilds it.
+    `df.attrs` describes what was loaded: source, from_cache, cache_created,
+    source_modified, cache_source_modified, stale (the source changed after the
+    cache was made) and cache_error.
+    """
+    f = find_overview(path)
+    mtime = f.stat().st_mtime
+    pq, meta_f = _overview_cache_files()
+    meta = {}
+    try:
+        meta = json.loads(meta_f.read_text())
+    except (OSError, ValueError):
+        pass
+    attrs = {"source": str(f), "source_modified": _iso(mtime), "cache_error": ""}
+    df = None
+    if not refresh and pq.is_file() and meta.get("source") == str(f):
+        try:
+            df = pd.read_parquet(pq)
+            attrs.update(from_cache=True, cache_created=meta.get("created", _iso(pq.stat().st_mtime)),
+                         cache_source_modified=meta.get("source_modified", ""),
+                         stale=mtime > dt.datetime.fromisoformat(
+                             meta.get("source_modified", "1970-01-01T00:00:00")).timestamp() + 1)
+        except Exception as e:                       # corrupt cache or pyarrow missing: rebuild
+            attrs["cache_error"] = f"cache not readable ({e}); rebuilt"
+            df = None
+    if df is None:
+        df = _parse_overview(f)
+        created = _iso(dt.datetime.now().timestamp())
+        attrs.update(from_cache=False, cache_created="", cache_source_modified=_iso(mtime), stale=False)
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = pq.with_suffix(".tmp")
+            df.to_parquet(tmp, index=False)
+            tmp.replace(pq)
+            meta_f.write_text(json.dumps({"source": str(f), "source_modified": _iso(mtime),
+                                          "created": created, "rows": len(df)}))
+            attrs["cache_created"] = created
+        except Exception as e:                       # e.g. no pyarrow: work without a cache
+            attrs["cache_error"] = f"no cache written ({e})"
+    df.attrs.update(attrs)
+    return df
+
+
+def overview_summary(df: pd.DataFrame) -> str:
+    """One line describing the loaded overview and its cache (for the GUI and CLI)."""
+    a = df.attrs
+    s = f"Overview: {a.get('source')} · {len(df):,} rows · table modified {a.get('source_modified', '?')[:16].replace('T', ' ')}"
+    if a.get("cache_created"):
+        s += f" · cache created {a['cache_created'][:16].replace('T', ' ')}"
+    if a.get("stale"):
+        s += " · the table is NEWER than the cache: refresh"
+    if a.get("cache_error"):
+        s += f" · {a['cache_error']}"
+    return s
 
 
 def normalize_name(name: str) -> str:
@@ -167,18 +242,78 @@ def read_query_file(path: str | Path) -> list[Query]:
     return out
 
 
-def resolve_name(name: str, timeout: float = 20.0) -> tuple[float, float]:
-    """Coordinates (deg, ICRS) from Sesame on the Harvard/CfA mirror (SIMBAD first)."""
-    url = SESAME_URL.format(name=urllib.parse.quote(name))
+@dataclass
+class Resolved:
+    """A resolved target: ICRS position (deg), known identifiers, and where it came from."""
+    ra: float
+    dec: float
+    aliases: list
+    source: str = ""
+
+
+def _name_cache_file() -> Path:
+    return CACHE_DIR / "names.json"
+
+
+def _load_names() -> dict:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            text = r.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError) as e:
-        raise ConnectionError(f"Sesame lookup failed for {name!r}: {e}") from e
+        return json.loads(_name_cache_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_sesame(text: str) -> Resolved | None:
+    """Parse the plain-text Sesame answer (-oI): position (%J) and identifiers (%I)."""
     m = re.search(r"^%J\s+([-+\d.]+)\s+([-+\d.]+)", text, re.M)
     if not m:
+        return None
+    aliases = [a.strip() for a in re.findall(r"^%I(?:\.\d+)?\s+(.+)$", text, re.M)][:300]
+    return Resolved(float(m.group(1)), float(m.group(2)), aliases)
+
+
+def resolve_target(name: str, timeout: float = 15.0, use_cache: bool = True) -> Resolved:
+    """Position and aliases of a target.
+
+    Order: local cache (~/.cache/hermes/names.json) -> Sesame at Harvard/CfA ->
+    Sesame at CDS. Raises LookupError if the name is unknown, ConnectionError if
+    no server could be reached and the name is not cached.
+    """
+    key = normalize_name(name)
+    names = _load_names()
+    if use_cache and key in names:
+        d = names[key]
+        return Resolved(d["ra"], d["dec"], d.get("aliases", []), "cache")
+    errors, unknown = [], False
+    for tmpl in SESAME_URLS:
+        url = tmpl.format(name=urllib.parse.quote(name))
+        host = urllib.parse.urlparse(url).netloc
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                text = r.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError) as e:
+            errors.append(f"{host}: {e}")
+            continue
+        res = parse_sesame(text)
+        if res:
+            res.source = host
+            try:
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                names[key] = {"ra": res.ra, "dec": res.dec, "aliases": res.aliases, "source": host,
+                              "time": _iso(dt.datetime.now().timestamp())}
+                _name_cache_file().write_text(json.dumps(names))
+            except OSError:
+                pass
+            return res
+        unknown = True
+    if unknown:
         raise LookupError(f"{name!r} not resolved by Sesame")
-    return float(m.group(1)), float(m.group(2))
+    raise ConnectionError(f"Sesame lookup failed for {name!r}: " + "; ".join(errors))
+
+
+def resolve_name(name: str, timeout: float = 15.0) -> tuple[float, float]:
+    """(ra, dec) in degrees; kept for scripts. See resolve_target for aliases."""
+    r = resolve_target(name, timeout)
+    return r.ra, r.dec
 
 
 def angular_separation_deg(ra, dec, ra0, dec0):
@@ -191,8 +326,13 @@ def angular_separation_deg(ra, dec, ra0, dec0):
 
 def run_query(df: pd.DataFrame, q: Query, radius_arcsec: float = DEFAULT_RADIUS_ARCSEC,
               include_calibration: bool = False, program: int | None = None,
-              log: Callable[[str], None] = lambda s: None) -> pd.DataFrame:
-    """Observations matching one query. Adds `sep_arcsec` and `match` columns."""
+              log: Callable[[str], None] = lambda s: None,
+              resolutions: dict | None = None) -> pd.DataFrame:
+    """Observations matching one query. Adds `sep_arcsec` and `match` columns.
+
+    A target name matches by position (cone) or by OBJECT name, also through any
+    identifier Sesame knows for the star (HD, BD, V*, ...).
+    """
     sel = df if include_calibration else df[df["science"]]
     if q.kind == "prog":
         res = sel[sel["prog_id"] == q.value].copy()
@@ -200,13 +340,19 @@ def run_query(df: pd.DataFrame, q: Query, radius_arcsec: float = DEFAULT_RADIUS_
         res["match"] = "program"
     else:
         ra0 = dec0 = None
+        names = {normalize_name(q.value)} if q.kind == "name" else set()
         if q.kind == "coord":
             ra0, dec0 = q.value
         else:
             try:
-                ra0, dec0 = resolve_name(str(q.value))
-                log(f"{q.value}: resolved to RA={ra0:.5f} Dec={dec0:+.5f}")
-            except LookupError as e:
+                r = resolve_target(str(q.value))
+                ra0, dec0 = r.ra, r.dec
+                names |= {n for n in map(normalize_name, r.aliases) if len(n) >= 3}
+                log(f"{q.value}: RA={ra0:.5f} Dec={dec0:+.5f} ({r.source}, {len(r.aliases)} aliases)")
+                if resolutions is not None:
+                    resolutions[q.label] = {"ra": ra0, "dec": dec0, "source": r.source,
+                                            "n_aliases": len(r.aliases)}
+            except (LookupError, ConnectionError) as e:
                 log(f"{e}; using the OBJECT name only")
         mask = np.zeros(len(sel), bool)
         sep = np.full(len(sel), np.nan)
@@ -218,7 +364,7 @@ def run_query(df: pd.DataFrame, q: Query, radius_arcsec: float = DEFAULT_RADIUS_
             mask |= np.nan_to_num(sep, nan=np.inf) <= radius_arcsec
         by_pos = mask.copy()
         if q.kind == "name":
-            mask |= (sel["_norm"] == normalize_name(q.value)).to_numpy()
+            mask |= sel["_norm"].isin(names).to_numpy()
         res = sel[mask].copy()
         res["sep_arcsec"] = sep[mask]
         res["match"] = np.where(by_pos[mask], "position", "name")
@@ -231,8 +377,23 @@ def run_query(df: pd.DataFrame, q: Query, radius_arcsec: float = DEFAULT_RADIUS_
 
 def run_queries(df: pd.DataFrame, queries: Iterable[Query], **kw) -> pd.DataFrame:
     """Run several queries; rows from all of them, tagged by the `query` column."""
-    parts = [run_query(df, q, **kw) for q in queries]
-    return pd.concat(parts, ignore_index=True) if parts else df.iloc[0:0]
+    queries = list(queries)
+    resolutions: dict = {}
+    parts = [run_query(df, q, resolutions=resolutions, **kw) for q in queries]
+    out = pd.concat(parts, ignore_index=True) if parts else df.iloc[0:0].copy()
+    out.attrs["search"] = {
+        "tool_version": __version__,
+        "time": _iso(dt.datetime.now().timestamp()),
+        "queries": [{"kind": q.kind, "value": q.value if q.kind != "coord" else list(q.value),
+                     "label": q.label} for q in queries],
+        "radius_arcsec": kw.get("radius_arcsec", DEFAULT_RADIUS_ARCSEC),
+        "only_program": kw.get("program"),
+        "include_calibration": kw.get("include_calibration", False),
+        "resolved": resolutions,
+        "overview": {k: df.attrs.get(k) for k in
+                     ("source", "source_modified", "from_cache", "cache_created")},
+    }
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -325,20 +486,22 @@ def estimate_snr(wave: np.ndarray, flux: np.ndarray,
                  window: tuple[float, float] = SNR_WINDOW) -> float:
     """Per-pixel S/N of a spectrum from the flux alone (DER_SNR, Stoehr et al. 2008).
 
-    S/N = 1.4826/sqrt(6) * median(f) / median(|2 f_i - f_{i-2} - f_{i+2}|) in `window`.
-    No error spectrum or continuum is needed, but the pixels are oversampled, so
-    the value is approximate (it tends to be somewhat optimistic).
+    S/N = median(f) / noise, noise = 1.4826/sqrt(6) * median(|2 f_i - f_{i-2} - f_{i+2}|), in `window`.
+    No error spectrum or continuum is needed. HERMES pixels are oversampled, so the
+    noise is correlated between neighbours and this can read somewhat high: treat
+    it as approximate and prefer the header value (SNR65) when there is one.
     """
     f = flux[(wave >= window[0]) & (wave <= window[1])]
     f = f[np.isfinite(f)]
     if f.size < 50:
         return float("nan")
-    noise = np.median(np.abs(2 * f[2:-2] - f[:-4] - f[4:]))
-    return float(1.482602 / np.sqrt(6) * np.median(f) / noise) if noise > 0 else float("nan")
+    med_dev = np.median(np.abs(2 * f[2:-2] - f[:-4] - f[4:]))
+    noise = 1.482602 / np.sqrt(6) * med_dev
+    return float(np.median(f) / noise) if noise > 0 else float("nan")
 
 
 def _snr_cache_file(window) -> Path:
-    return SNR_CACHE_DIR / f"snr2_{SNR_KEY}_{window[0]:.0f}_{window[1]:.0f}.csv"
+    return CACHE_DIR / f"snr3_{SNR_KEY}_{window[0]:.0f}_{window[1]:.0f}.csv"
 
 
 def load_snr_cache(window=SNR_WINDOW) -> dict[int, tuple[float, str]]:
@@ -352,7 +515,7 @@ def load_snr_cache(window=SNR_WINDOW) -> dict[int, tuple[float, str]]:
 
 def save_snr_cache(cache: dict[int, tuple[float, str]], window=SNR_WINDOW) -> None:
     try:
-        SNR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
         pd.DataFrame({"unseq": list(cache), "snr": [v[0] for v in cache.values()],
                       "src": [v[1] for v in cache.values()]}).to_csv(_snr_cache_file(window), index=False)
     except OSError:
@@ -498,8 +661,25 @@ def find_spectrum(row: pd.Series, local_dir: str | Path | None = None) -> Path |
     return src if _is_file(src) else None
 
 
-def save_lists(obs: pd.DataFrame, outdir: str | Path) -> list[Path]:
-    """Write outdir/<label>/<label>.list (tab separated) for every query."""
+def write_provenance(directory: str | Path, info: dict) -> Path:
+    """Append a record to <directory>/provenance.json (a list of runs)."""
+    d = Path(directory).expanduser()
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / "provenance.json"
+    try:
+        runs = json.loads(f.read_text())
+    except (OSError, ValueError):
+        runs = []
+    runs.append({"tool": "hermes-xplorer", "version": __version__,
+                 "written": _iso(dt.datetime.now().timestamp()), **info})
+    f.write_text(json.dumps(runs, indent=1, default=str))
+    return f
+
+
+def save_lists(obs: pd.DataFrame, outdir: str | Path, info: dict | None = None,
+               product: str | None = None) -> list[Path]:
+    """Write outdir/<label>/<label>.list (tab separated) and provenance.json per query."""
+    info = info if info is not None else obs.attrs.get("search", {})
     written = []
     for label, sub in obs.groupby("query", sort=False):
         d = Path(outdir).expanduser() / label
@@ -507,6 +687,11 @@ def save_lists(obs: pd.DataFrame, outdir: str | Path) -> list[Path]:
         f = d / f"{label}.list"
         sub[["query"] + [c for c in SHOW_COLUMNS if c in sub] +
             ["ra", "dec", "sep_arcsec", "match", "filename"]].to_csv(f, sep="\t", index=False)
+        q = [x for x in info.get("queries", []) if x.get("label") == label]
+        write_provenance(d, {"action": "list", "query": q[0] if q else {"label": label},
+                             "n_observations": int(len(sub)), "product": product,
+                             "unseq": [int(u) for u in sub["unseq"]],
+                             **{k: v for k, v in info.items() if k != "queries"}})
         written.append(f)
     return written
 
@@ -534,6 +719,8 @@ def main(argv=None) -> int:
     ap.add_argument("--snr", action="store_true",
                     help="get the S/N of each merged spectrum: SNR65 from the FITS header, else estimated; slow, cached")
     ap.add_argument("--overview", help="path to HermesFullDataOverview.tsv")
+    ap.add_argument("--refresh", action="store_true",
+                    help="rebuild the parquet cache of the overview table")
     ap.add_argument("--copy", action="store_true", help="copy the data locally")
     ap.add_argument("--product", default="merged", choices=list(PRODUCTS),
                     help="what to copy (default %(default)s)")
@@ -558,7 +745,7 @@ def main(argv=None) -> int:
         return 0
 
     if a.gui or not (a.target or a.coord or a.program or a.list):
-        from hermes_gui import main as gui_main
+        from .gui import main as gui_main
         gui_main()
         return 0
 
@@ -568,8 +755,8 @@ def main(argv=None) -> int:
     if a.list:
         queries += read_query_file(a.list)
 
-    df = load_overview(a.overview)
-    print(f"Overview: {df.attrs['source']} ({len(df)} rows)", file=sys.stderr)
+    df = load_overview(a.overview, refresh=a.refresh)
+    print(overview_summary(df), file=sys.stderr)
     obs = run_queries(df, queries, radius_arcsec=a.radius, include_calibration=a.all_modes,
                       program=a.only_program, log=lambda s: print(s, file=sys.stderr))
     if obs.empty:
@@ -585,7 +772,7 @@ def main(argv=None) -> int:
     print("\n" + obs.groupby("query", sort=False).size().to_string(), file=sys.stderr)
 
     if a.copy or a.dry_run:
-        lists = save_lists(obs, a.outdir) if not a.dry_run else []
+        lists = save_lists(obs, a.outdir, product=a.product) if not a.dry_run else []
         st = copy_observations(obs, a.outdir, a.product, dry_run=a.dry_run)
         print("\n" + st["status"].value_counts().to_string())
         for f in lists:
