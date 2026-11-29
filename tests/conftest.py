@@ -64,3 +64,10 @@ def fake_archive(tmp_path, monkeypatch):
     monkeypatch.setattr(ha, "LOCAL_OVERVIEW", tmp_path / "no_local_overview.tsv")
     monkeypatch.setattr(ha, "CACHE_DIR", tmp_path / "cache")
     return root
+
+
+@pytest.fixture(autouse=True)
+def isolated_line_config(tmp_path, monkeypatch):
+    """Never read or write the user's saved line-panel widths during tests."""
+    from hermes_xplorer import lines
+    monkeypatch.setattr(lines, "CONFIG_FILE", tmp_path / "config" / "line_widths.json")

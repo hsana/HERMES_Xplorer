@@ -45,6 +45,12 @@ def test_plot_normalise_lines_stack_windows(root):
     nw.destroy()
     lw = lines.LinePreviewWindow(pw)
     lw.update()
+    n_marked = sum(len(a.texts) for a in lw.fig.axes)
+    assert n_marked > 0                        # neighbouring lines are labelled by default
+    lw.mark.set(False)
+    lw.redraw()
+    lw.update()
+    assert sum(len(a.texts) for a in lw.fig.axes) < n_marked
     lw.destroy()
     sw = stack.StackWindow(pw)
     sw.update()
@@ -115,3 +121,110 @@ def test_main_window_overview_label_and_refresh(root, fake_archive):
         assert first.startswith("Overview:")
     finally:
         app.destroy()
+
+
+def test_line_preview_layout_and_widths(root):
+    pw = _plotwin(root, n=2)
+    lw = lines.LinePreviewWindow(pw)
+    lw.update()
+    panels = [a for a in lw.fig.axes if a.get_visible() and a.get_title()]
+    assert lw.ncols.get() == "5"
+    rows = {round(a.get_position().y0, 3) for a in panels}
+    assert len(panels) == 28 and len(rows) == 6                  # 28 lines: 6 rows of up to 5
+    assert all(abs(a.get_xlim()[1] - 500) < 1 for a in panels)   # +-500 km/s everywhere
+    lw.set_widths({"Hα 6563": 1500.0})
+    lw.update()
+    ha_panel = next(a for a in lw.fig.axes if a.get_title() == "Hα 6563")
+    assert ha_panel.get_xlim()[1] == pytest.approx(1500)
+    assert lines.load_widths()["Hα 6563"] == 1500.0              # remembered
+    dlg = lines.LineWidthsDialog(lw)
+    dlg.update()
+    dlg.all.set("300")
+    dlg._set_all()
+    assert dlg.apply() is True
+    assert all(abs(a.get_xlim()[1] - 300) < 1 for a in lw.fig.axes if a.get_visible() and a.get_title())
+    dlg.vars["Hβ 4861"].set("5")                                  # invalid: refused, nothing changes
+    import tkinter.messagebox as mb
+    mb.showerror = lambda *a, **k: None
+    assert dlg.apply() is False
+    dlg.destroy()
+    lw.destroy()
+
+
+def test_select_spectra_drives_plot_lines_and_stack(root):
+    pw = _plotwin(root, n=4)
+    lw = lines.LinePreviewWindow(pw)
+    pw.lines_win = lw
+    lw.update()
+    assert len(pw.ax.lines) == 4 and pw.count_text.get() == "4 of 4 shown"
+    pw.open_selector()
+    sel = pw.selector
+    pw.open_selector()                          # a second click re-uses the open dialog
+    assert pw.selector is sel
+    sel.update()
+    assert len(sel.vars) == 4 and sel.count.get() == "4 of 4 shown"
+    colour_of = {sp["label"]: sp["cid"] for sp in pw.spectra}
+    sel._set(lambda sp: sp["label"].startswith(("1000", "1002")))          # keep two
+    pw.update()
+    assert [sp["label"][:4] for sp in pw.visible_spectra()] == ["1000", "1002"]
+    assert len(pw.ax.lines) == 2 and pw.count_text.get() == "2 of 4 shown"
+    assert [ln.get_color() for ln in pw.ax.lines] == ["C0", "C2"]           # colours stay with their spectrum
+    lw.update()
+    first = next(a for a in lw.fig.axes if a.get_visible() and a.get_title())
+    assert len(first.lines) >= 2 and {ln.get_color() for ln in first.lines if ln.get_label()[:4] in ("1000", "1002")} == {"C0", "C2"}
+    sel.filter.set("1001")
+    sel._only_matching()
+    assert [sp["label"][:4] for sp in pw.visible_spectra()] == ["1001"]
+    sel._set(lambda sp: sp["show"] or sp["label"].startswith("1003"))      # "add matching"-style rule
+    assert len(pw.visible_spectra()) == 2
+    sel._set(lambda sp: not sp["show"])                                     # invert
+    assert len(pw.visible_spectra()) == 2
+    sel._set(lambda sp: False)
+    assert pw.visible_spectra() == [] and "No spectrum selected" in "".join(t.get_text() for t in pw.ax.texts)
+    lw.update()
+    assert not any(a.get_visible() and a.get_title() for a in lw.fig.axes)
+    sel._set(lambda sp: True)
+    pw.add("1004 NEW", LAM, synth_flux(seed=9), None, False, 60.0, 2459005.0)   # new spectra appear in the dialog
+    assert len(sel.vars) == 5 and len(pw.visible_spectra()) == 5
+    sw = stack.StackWindow(pw)
+    sw.update()
+    assert sw.result["n"] == 5
+    sel._set(lambda sp: sp["label"].startswith(("1000", "1001")))
+    sw.redraw()
+    assert sw.result["n"] == 2                                              # "Update" follows the selection
+    sw.destroy()
+    sel.destroy()
+    lw.destroy()
+
+
+def test_line_preview_rows_columns_and_pages(root, tmp_path):
+    pw = _plotwin(root, n=2)
+    lw = lines.LinePreviewWindow(pw)
+    lw.update()
+    assert lw.n_pages == 1 and lw.page_text.get() == "page 1/1"
+    lw.ncols.set("6")
+    lw.nrows.set("2")                                   # 12 panels per page -> 28 lines need 3 pages
+    lw.redraw()
+    lw.update()
+    titles = lambda: [a.get_title() for a in lw.fig.axes if a.get_visible() and a.get_title()]
+    assert lw.n_pages == 3 and len(titles()) == 12
+    assert len({round(a.get_position().y0, 3) for a in lw.fig.axes if a.get_visible()}) == 2
+    page1 = titles()
+    lw.turn_page(1)
+    lw.update()
+    assert lw.page == 1 and titles() != page1 and lw.page_text.get() == "page 2/3"
+    lw.turn_page(5)                                      # clamped to the last page
+    assert lw.page == 2 and len(titles()) == 28 - 24
+    lw.turn_page(-9)
+    assert lw.page == 0
+    out = tmp_path / "all.pdf"
+    from tkinter import filedialog
+    filedialog.asksaveasfilename = lambda **k: str(out)
+    lw.save_all_pages()
+    assert out.is_file() and out.read_bytes().count(b"/Type /Page\n") + out.read_bytes().count(b"/Type /Page ") + out.read_bytes().count(b"/Type /Page/") >= 3
+    assert lw.page == 0                                  # the page shown before saving is restored
+    lw.nrows.set("")                                     # blank = automatic again
+    lw.ncols.set("5")
+    lw.redraw()
+    assert lw.n_pages == 1 and len(titles()) == 28
+    lw.destroy()

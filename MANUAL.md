@@ -45,7 +45,7 @@ Set **Copy** (what to copy) and **Output dir**, select rows (or none for all), p
 
 ## 6. Plotting
 
-Select rows (Ctrl/Shift for several) and press **Plot selected**, or double-click a row. The plot window offers median normalisation, vertical offset, wavelength range, **Autoscale** and **Save figure…**, plus the tools below.
+Select rows (Ctrl/Shift for several) and press **Plot selected**, or double-click a row. **Select spectra…** opens a check list of the spectra in the plot window (with All / None / Invert / Normalised only and a text filter): only the ticked ones are displayed, and the line preview, the normalisation chooser and the stack window all follow that choice. Each spectrum keeps its colour when others are hidden. The plot window offers median normalisation, vertical offset, wavelength range, **Autoscale** and **Save figure…**, plus the tools below.
 
 ## 7. Normalising
 
@@ -65,7 +65,7 @@ Output in `<Output dir>/<query>/normalised/`: `*_norm.fits`, `*_norm.json` (the 
 
 ## 8. Line preview
 
-**Line preview…** shows velocity-space panels around key OB-star lines for the plotted spectra: Balmer, He I, He II, C, N, O, Mg (Si optional). Choose groups, columns, width and offset; **Save figure…** exports it. Air wavelengths, barycentric frame (the pipeline has already applied the barycentric correction; `BVCOR` in the header is for reference); no stellar radial-velocity correction. Spectra not normalised with the tool are flattened locally around each line.
+**Line preview…** shows velocity-space panels around key OB-star lines for the plotted spectra: Balmer, He I, He II, C, N, O, Mg (Si optional). Each panel is ±500 km/s wide by default and the panels are laid out in 5 columns (rows as needed). Choose groups, **columns**, **rows** (blank = automatic), a width multiplier and an offset; if rows × columns is smaller than the number of lines, the preview is split into pages (**◀ ▶**), and **Save all pages (PDF)…** writes every page to one PDF; **Widths…** opens a panel to set the half-width of every line (or all at once), remembered between sessions in `~/.config/hermes_xplorer/line_widths.json`; **Mark neighbouring lines** labels other known lines inside a panel; **Save figure…** exports it. Air wavelengths, barycentric frame (the pipeline has already applied the barycentric correction; `BVCOR` in the header is for reference); no stellar radial-velocity correction. Spectra not normalised with the tool are flattened locally around each line.
 
 ## 9. Stack and dynamic spectrum
 

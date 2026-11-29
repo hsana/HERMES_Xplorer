@@ -34,8 +34,12 @@ class PlotWindow(tk.Toplevel):
         from matplotlib.figure import Figure
         self.title("HERMES spectra")
         self.geometry("1000x600")
-        # each: {"label", "w", "f", "path", "norm" (True once continuum-normalised)}
+        # each: {"label", "w", "f", "path", "norm" (True once continuum-normalised),
+        #        "snr", "bjd", "show" (displayed?), "cid" (stable colour number)}
         self.spectra: list[dict] = []
+        self._next_cid = 0
+        self.selector = None            # the "Select spectra" dialog, when open
+        self.lines_win = None           # the line preview window, when open
         self.fig = Figure(figsize=(9, 5), tight_layout=True)
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, master=self)
@@ -59,11 +63,13 @@ class PlotWindow(tk.Toplevel):
         ttk.Button(bar, text="Clear", command=self.clear).pack(side="left", padx=(6, 0))
         tools = ttk.Frame(self, padding=(4, 0, 4, 4))
         self.tools = tools
+        ttk.Button(tools, text="Select spectra…", command=self.open_selector).pack(side="left")
+        self.count_text = tk.StringVar()
+        ttk.Label(tools, textvariable=self.count_text, width=16).pack(side="left", padx=(4, 10))
         ttk.Button(tools, text="Normalise…", command=self.open_normalise).pack(side="left")
         ttk.Button(tools, text="Line preview…", command=self.open_lines).pack(side="left", padx=6)
         ttk.Button(tools, text="Stack / dynamic…", command=self.open_stack).pack(side="left")
         ttk.Button(tools, text="Save figure…", command=self.save_figure).pack(side="left")
-        ttk.Label(tools, text="Tools for the spectra shown below").pack(side="left", padx=8)
         self.message = ""
 
         self.tools.pack(fill="x", after=bar)
@@ -74,12 +80,33 @@ class PlotWindow(tk.Toplevel):
 
     def add(self, label, wave, flux, path=None, norm=False, snr=None, bjd=None):
         self.spectra.append({"label": label, "w": wave, "f": flux, "path": path, "norm": norm,
-                             "snr": snr, "bjd": bjd})
+                             "snr": snr, "bjd": bjd, "show": True, "cid": self._next_cid})
+        self._next_cid += 1
+        if self.selector is not None and self.selector.winfo_exists():
+            self.selector.rebuild()
         self.redraw()
+
+    def visible_spectra(self) -> list[dict]:
+        """The spectra currently selected for display (used by every tool window)."""
+        return [sp for sp in self.spectra if sp.get("show", True)]
+
+    def selection_changed(self):
+        """Called when the selection of displayed spectra changes."""
+        self.redraw()
+        if self.lines_win is not None and self.lines_win.winfo_exists():
+            self.lines_win.redraw()
+
+    def open_selector(self):
+        if self.selector is not None and self.selector.winfo_exists():
+            self.selector.lift()
+            return
+        self.selector = SpectrumSelector(self)
 
     def clear(self):
         self.spectra.clear()
         self.message = ""
+        if self.selector is not None and self.selector.winfo_exists():
+            self.selector.rebuild()
         self.redraw()
 
     def replace_spectrum(self, index, flux, label, path=None):
@@ -89,36 +116,39 @@ class PlotWindow(tk.Toplevel):
         self.redraw()
 
     def open_normalise(self):
-        if not self.spectra:
-            messagebox.showinfo("HERMES", "Plot a spectrum first.", parent=self)
+        vis = self.visible_spectra()
+        if not vis:
+            messagebox.showinfo("HERMES", "No spectrum is selected for display.", parent=self)
             return
-        index = 0
-        if len(self.spectra) > 1:
-            index = self._choose_spectrum()
-            if index is None:
+        chosen = vis[0]
+        if len(vis) > 1:
+            chosen = self._choose_spectrum(vis)
+            if chosen is None:
                 return
+        index = next(i for i, sp in enumerate(self.spectra) if sp is chosen)
         from .norm import NormalizeWindow
         sp = self.spectra[index]
         NormalizeWindow(self, sp["label"], sp["w"], sp["f"], sp.get("path"),
                         apply_cb=lambda nf, label, path: self.replace_spectrum(index, nf, label, path))
 
-    def _choose_spectrum(self):
+    def _choose_spectrum(self, vis):
+        """Ask which of the displayed spectra to normalise; returns that spectrum dict."""
         win = tk.Toplevel(self)
         win.title("Which spectrum?")
         win.transient(self)
-        var = tk.StringVar(value=self.spectra[0]["label"])
+        var = tk.StringVar(value=vis[0]["label"])
         ttk.Label(win, text="Spectrum to normalise").pack(padx=12, pady=(12, 4))
-        ttk.Combobox(win, textvariable=var, values=[s["label"] for s in self.spectra],
+        ttk.Combobox(win, textvariable=var, values=[s["label"] for s in vis],
                      state="readonly", width=48).pack(padx=12)
-        out = {"i": None}
+        out = {"sp": None}
 
         def ok():
-            out["i"] = [s["label"] for s in self.spectra].index(var.get())
+            out["sp"] = vis[[s["label"] for s in vis].index(var.get())]
             win.destroy()
         ttk.Button(win, text="OK", command=ok).pack(pady=12)
         win.grab_set()
         self.wait_window(win)
-        return out["i"]
+        return out["sp"]
 
     def save_figure(self):
         f = filedialog.asksaveasfilename(defaultextension=".png", parent=self, initialfile="spectra",
@@ -127,15 +157,15 @@ class PlotWindow(tk.Toplevel):
             self.fig.savefig(f, dpi=200)
 
     def open_stack(self):
-        if len(self.spectra) < 2:
-            messagebox.showinfo("HERMES", "Plot at least two spectra first.", parent=self)
+        if len(self.visible_spectra()) < 2:
+            messagebox.showinfo("HERMES", "Select at least two spectra for display first.", parent=self)
             return
         from .stack import StackWindow
         StackWindow(self)
 
     def open_lines(self):
         from .lines import LinePreviewWindow
-        LinePreviewWindow(self)
+        self.lines_win = LinePreviewWindow(self)
 
     def note(self, text):
         """Text shown in the empty axes (e.g. why nothing could be plotted)."""
@@ -162,11 +192,13 @@ class PlotWindow(tk.Toplevel):
         off = self._num(self.offset) or 0.0
         lo, hi = self._num(self.wmin), self._num(self.wmax)
         ys = []
-        for k, sp in enumerate(self.spectra):
+        vis = self.visible_spectra()
+        self.count_text.set(f"{len(vis)} of {len(self.spectra)} shown")
+        for k, sp in enumerate(vis):
             label, w, f = sp["label"], sp["w"], sp["f"]
             y = f / np.nanmedian(f) if (self.norm.get() and not sp["norm"]) else f
             y = y + k * off
-            ax.plot(w, y, lw=0.6, label=label)
+            ax.plot(w, y, lw=0.6, label=label, color=f"C{sp['cid'] % 10}")
             sel = np.ones(w.size, bool)
             if lo is not None:
                 sel &= w >= lo
@@ -175,7 +207,7 @@ class PlotWindow(tk.Toplevel):
             ys.append(y[sel & np.isfinite(y)])
         ax.set_xlabel("Wavelength (Å)")
         ax.set_ylabel("Normalised flux" if self.norm.get() else "Flux")
-        if self.spectra:
+        if vis:
             ax.relim()
             ax.autoscale(enable=True, axis="both", tight=False)
             if lo is not None or hi is not None:
@@ -186,10 +218,12 @@ class PlotWindow(tk.Toplevel):
                 y0, y1 = np.percentile(y, [0.5, 99.8])
                 pad = 0.05 * (y1 - y0 or 1.0)
                 ax.set_ylim(y0 - pad, y1 + pad)
-            if self.legend.get() and len(self.spectra) <= 25:
+            if self.legend.get() and len(vis) <= 25:
                 ax.legend(fontsize=7, loc="upper right")
         else:
-            ax.text(0.5, 0.5, self.message or "Select rows in the table and press “Plot selected”",
+            empty = ("No spectrum selected: use “Select spectra…”" if self.spectra
+                     else "Select rows in the table and press “Plot selected”")
+            ax.text(0.5, 0.5, self.message or empty,
                     transform=ax.transAxes, ha="center", va="center", wrap=True, color="0.4")
         self.canvas.draw()
         try:
@@ -197,6 +231,99 @@ class PlotWindow(tk.Toplevel):
             self.toolbar.push_current()    # ... so Home returns to this autoscaled view
         except Exception:
             pass
+
+
+class SpectrumSelector(tk.Toplevel):
+    """Check list of the spectra in the plot window: choose which ones are displayed.
+
+    The choice applies to the plot, the line preview and the stack window.
+    """
+
+    def __init__(self, plotwin):
+        super().__init__(plotwin)
+        self.plotwin = plotwin
+        self.title("Select spectra")
+        self.geometry("620x520")
+        self.vars: list[tuple[dict, tk.BooleanVar]] = []
+
+        top = ttk.Frame(self, padding=6)
+        top.pack(fill="x")
+        for text, cmd in (("All", lambda: self._set(lambda sp: True)),
+                          ("None", lambda: self._set(lambda sp: False)),
+                          ("Invert", lambda: self._set(lambda sp: not sp["show"])),
+                          ("Normalised only", lambda: self._set(lambda sp: bool(sp["norm"])))):
+            ttk.Button(top, text=text, command=cmd).pack(side="left", padx=2)
+        bar = ttk.Frame(self, padding=(6, 0, 6, 6))
+        bar.pack(fill="x")
+        self.filter = tk.StringVar()
+        ttk.Label(bar, text="Label contains").pack(side="left")
+        e = ttk.Entry(bar, textvariable=self.filter, width=18)
+        e.pack(side="left", padx=4)
+        e.bind("<Return>", lambda _e: self._only_matching())
+        ttk.Button(bar, text="Show only matching", command=self._only_matching).pack(side="left")
+        ttk.Button(bar, text="Add matching", command=lambda: self._set(
+            lambda sp: sp["show"] or self._match(sp))).pack(side="left", padx=4)
+        self.count = tk.StringVar()
+        ttk.Label(bar, textvariable=self.count).pack(side="right")
+
+        box = ttk.Frame(self)
+        box.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.canvas = tk.Canvas(box, highlightthickness=0)
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=sb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.inner = ttk.Frame(self.canvas)
+        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.rebuild()
+
+    @staticmethod
+    def _describe(sp):
+        bits = [sp["label"]]
+        if sp.get("snr"):
+            bits.append(f"S/N {sp['snr']:.0f}")
+        if sp.get("norm"):
+            bits.append("normalised")
+        return "   ·   ".join(bits)
+
+    def _match(self, sp):
+        t = self.filter.get().strip().lower()
+        return bool(t) and t in sp["label"].lower()
+
+    def rebuild(self):
+        """(Re)create the check boxes from the plot window's spectra."""
+        for w in self.inner.winfo_children():
+            w.destroy()
+        self.vars = []
+        for i, sp in enumerate(self.plotwin.spectra):
+            v = tk.BooleanVar(value=sp.get("show", True))
+            color = f"C{sp['cid'] % 10}"
+            import matplotlib.colors as mcolors
+            tk.Label(self.inner, text="■", fg=mcolors.to_hex(color)).grid(row=i, column=0)
+            ttk.Checkbutton(self.inner, text=self._describe(sp), variable=v,
+                            command=self._changed).grid(row=i, column=1, sticky="w")
+            self.vars.append((sp, v))
+        self._count()
+
+    def _count(self):
+        n = sum(1 for sp, _ in self.vars if sp.get("show", True))
+        self.count.set(f"{n} of {len(self.vars)} shown")
+
+    def _changed(self):
+        for sp, v in self.vars:
+            sp["show"] = bool(v.get())
+        self._count()
+        self.plotwin.selection_changed()
+
+    def _set(self, rule):
+        for sp, v in self.vars:
+            v.set(bool(rule(sp)))
+        self._changed()
+
+    def _only_matching(self):
+        if self.filter.get().strip():
+            self._set(self._match)
 
 
 class App(tk.Tk):

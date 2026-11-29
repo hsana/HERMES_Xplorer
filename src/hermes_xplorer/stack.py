@@ -132,7 +132,7 @@ class StackWindow(tk.Toplevel):
         from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
         from matplotlib.figure import Figure
         self.plotwin = plotwin
-        self.spectra = list(plotwin.spectra)
+        self.spectra = plotwin.visible_spectra()
         self.result = None
         self.title(f"Stack / dynamic spectrum ({len(self.spectra)} spectra)")
         self.geometry("1150x850")
@@ -176,6 +176,11 @@ class StackWindow(tk.Toplevel):
             return default
 
     def redraw(self):
+        self.spectra = self.plotwin.visible_spectra()       # follows "Select spectra…"
+        self.title(f"Stack / dynamic spectrum ({len(self.spectra)} spectra)")
+        if len(self.spectra) < 1:
+            messagebox.showinfo("Stack", "No spectrum is selected for display.", parent=self)
+            return
         try:
             rng = (self._float(self.lo, 4400.0), self._float(self.hi, 4600.0))
             self.status.set("Working…")
