@@ -89,6 +89,8 @@ hermes-archive -c "341.5468 40.1073" -r 20          # coordinates
 hermes-archive -p 10 -p 23 --copy -o ~/HERMES_data  # programs + copy
 hermes-archive -l queries.txt --copy --snr
 hermes-archive -d ~/my_spectra --snr                # a local directory
+hermes-archive -n 20250822..20250901              # every frame of a range of nights
+hermes-archive -n 20250822 --raw --copy -o ~/raw     # raw frames of a night, copied
 hermes-archive -p 10 --refresh                      # rebuild the overview cache first
 ```
 
@@ -96,6 +98,6 @@ hermes-archive -p 10 --refresh                      # rebuild the overview cache
 
 - **No overview table**: mount `/STER` or put `HermesFullDataOverview.tsv` in `data/`. If `/STER` is not mounted the copy in `data/` is used and the top line says so.
 - **Name not resolved / offline**: only the OBJECT-name match is used; try coordinates. Names resolved once are cached in `~/.cache/hermes/names.json`.
-- **"no access" / red rows**: some nights are not readable with your account.
+- **"no access" / red rows**: some nights are not readable with your account, or `/STER` is not mounted (then only local copies in the output directory count as available).
 - **Early 2009 data** have no reduced files in the archive; copy `raw` instead.
 - **Odd behaviour in a window**: the batch dialog and the main window show errors in their log boxes.
