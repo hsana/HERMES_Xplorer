@@ -1,4 +1,5 @@
 """Open every window once with real widgets, so a broken GUI is caught before a user does."""
+import gc
 import time
 
 import pytest
@@ -18,6 +19,7 @@ def root():
     r.withdraw()
     yield r
     r.destroy()
+    gc.collect()      # free Tk images here: a worker thread must never be the one to finalise them
 
 
 def _plotwin(root, n=3):
@@ -69,6 +71,7 @@ def test_batch_blind_and_visual(root, fake_archive, tmp_path):
     d = norm.BatchNormalizeDialog(root, rows, out, None)
     d.mode.set("blind")
     d.telluric.set(False)
+    gc.collect()
     d.start()
     t0 = time.time()
     while d.running and time.time() - t0 < 60:
@@ -77,7 +80,8 @@ def test_batch_blind_and_visual(root, fake_archive, tmp_path):
     for _ in range(10):
         root.update()
     summary = out / "prog_10" / "normalised" / "normalisation_summary.csv"
-    assert summary.is_file() and (out / "prog_10" / "normalised" / "provenance.json").is_file()
+    assert summary.is_file() and (out / "prog_10" / "normalised" / "provenance.json").is_file(), \
+        d.log.get("1.0", "end")
     d.destroy()
 
     out2 = tmp_path / "out2"
@@ -228,3 +232,43 @@ def test_line_preview_rows_columns_and_pages(root, tmp_path):
     lw.redraw()
     assert lw.n_pages == 1 and len(titles()) == 28
     lw.destroy()
+
+
+def test_for_daniel_menu_and_raw_option(root, fake_archive, monkeypatch):
+    from hermes_xplorer import update
+    shown = []
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda t, m, **k: shown.append(("info", m)))
+    monkeypatch.setattr(gui.messagebox, "showwarning", lambda t, m, **k: shown.append(("warn", m)))
+    monkeypatch.setattr(update, "check", lambda: {
+        "status": "update_available", "installed": "0.2.0", "latest": "0.3.0",
+        "message": "A newer version is available: 0.3.0 (installed 0.2.0).", "how_to_update": "git pull"})
+    app = gui.App()
+    try:
+        menu = app.nametowidget(app["menu"])
+        assert menu.entrycget(0, "label") == "For Daniel"
+        sub = app.nametowidget(menu.entrycget(0, "menu"))
+        assert "up to date" in sub.entrycget(0, "label")
+        t0 = time.time()
+        while app.df is None and time.time() - t0 < 30:
+            app.update(); time.sleep(0.05)
+        sub.invoke(0)
+        t0 = time.time()
+        while not shown and time.time() - t0 < 10:
+            app.update(); time.sleep(0.05)
+        assert shown and shown[0][0] == "warn" and "git pull" in shown[0][1]
+        # raw search: night query lists the calibration frame too, and Copy switches to raw
+        app.raw.set(True); app._raw_toggled()
+        assert app.product.get() == "raw"
+        app.text.delete("1.0", "end"); app.text.insert("1.0", "night:20200101\n")
+        app._search()
+        t0 = time.time()
+        while "reduced" not in app.obs and time.time() - t0 < 20:
+            app.update(); time.sleep(0.05)
+        assert sorted(app.obs["unseq"]) == [1001, 3001]
+        t0 = time.time()
+        while app.obs["reduced"].isna().any() if "reduced" in app.obs else True:
+            app.update(); time.sleep(0.05)
+            if time.time() - t0 > 20: break
+        assert set(app.obs["reduced"]) <= {"missing", "ok"}
+    finally:
+        app.destroy()

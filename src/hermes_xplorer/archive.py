@@ -2,13 +2,16 @@
 """Query the Mercator/HERMES archive and make local copies of the spectra.
 
 The archive lives at /STER/mercator/hermes and is indexed by
-HermesFullDataOverview.tsv. Three kinds of query are supported, alone or mixed:
+HermesFullDataOverview.tsv. Four kinds of query are supported, alone or mixed:
 
   * a target name   -> coordinates resolved with Sesame (Harvard/CfA mirror of
                        SIMBAD/VizieR), then cone search in the overview + exact
                        match on the OBJECT name written by the observer
   * a RA/DEC pair   -> cone search (degrees, or sexagesimal "hh:mm:ss dd:mm:ss")
   * a program ID    -> every observation of that program
+  * a night / range -> every frame of YYYYMMDD, or YYYYMMDD..YYYYMMDD (-n on the command line)
+
+`--raw` (raw=True) searches the raw frames: calibration frames included, raw files checked/copied.
 
 Command line examples
 ---------------------
@@ -22,6 +25,7 @@ Query file: one query per line; "#" starts a comment.
   341.5468 40.1073      -> coordinates (deg)
   22:46:11.2 +40:06:26  -> coordinates (sexagesimal)
   prog:10  (or p10)     -> program ID
+  night:20250822        -> one night;  20250822..20250901 -> a range of nights
 
 Run without arguments (or with --gui) to open the GUI (hermes-xplorer).
 """
@@ -186,8 +190,8 @@ def normalize_name(name: str) -> str:
 # ----------------------------------------------------------------------------
 @dataclass
 class Query:
-    """One search: a target name, a coordinate pair, or a program ID."""
-    kind: str                       # "name" | "coord" | "prog"
+    """One search: a target name, a coordinate pair, a program ID or a night (range)."""
+    kind: str                       # "name" | "coord" | "prog" | "night"
     value: str | int | tuple
     label: str = ""                 # directory / file name
 
@@ -197,6 +201,9 @@ class Query:
                 self.label = f"prog_{self.value}"
             elif self.kind == "coord":
                 self.label = "coord_%.5f_%+.5f" % self.value
+            elif self.kind == "night":
+                lo, hi = self.value
+                self.label = f"night_{lo}" if lo == hi else f"night_{lo}_{hi}"
             else:
                 self.label = str(self.value)
         self.label = re.sub(r"[^A-Za-z0-9+._-]+", "_", self.label).strip("_")
@@ -214,11 +221,39 @@ def parse_coordinates(text: str) -> tuple[float, float]:
     return float(c.ra.deg), float(c.dec.deg)
 
 
+def _night_key(text: str) -> str | None:
+    """'20250822' or '2025-08-22' (also with / or .) -> '20250822'; else None."""
+    m = re.fullmatch(r"(\d{4})[-/.]?(\d{2})[-/.]?(\d{2})", text.strip())
+    if not m:
+        return None
+    y, mo, d = m.groups()
+    return y + mo + d if 1 <= int(mo) <= 12 and 1 <= int(d) <= 31 else None
+
+
+def parse_night(text: str) -> tuple[str, str] | None:
+    """One night or a range -> (first, last) as 'YYYYMMDD'; None if it is not a night.
+
+    Accepts '20250822', '2025-08-22', '20250822..20250901', '20250822 20250901',
+    '20250822-20250901', each optionally preceded by 'night:' or 'n:'.
+    """
+    s = re.sub(r"^(?:nights?|n)[ _:=]*", "", text.strip(), flags=re.I)
+    parts = [x for x in re.split(r"\s*(?:\.\.|\s|,|:|to|--|(?<=\d{8})-(?=\d{8}))\s*", s) if x]
+    keys = [_night_key(x) for x in parts]
+    if not keys or len(keys) > 2 or any(k is None for k in keys):
+        return None
+    lo, hi = keys[0], keys[-1]
+    return (lo, hi) if lo <= hi else (hi, lo)
+
+
 def parse_query(text: str) -> Query | None:
     """Turn one free-text line into a Query (None for blank / comment lines)."""
     s = text.split("#", 1)[0].strip()
     if not s:
         return None
+    if re.match(r"(?:nights?|n)[ _:=]*\d", s, re.I) or re.match(r"\d{4}-?\d{2}-?\d{2}\b", s):
+        nt = parse_night(s)
+        if nt:
+            return Query("night", nt)
     m = re.fullmatch(r"(?:prog(?:ram)?[ _:=-]*|p[ _:=-]*)(\d+)", s, re.I)
     if m:
         return Query("prog", int(m.group(1)))
@@ -327,14 +362,24 @@ def angular_separation_deg(ra, dec, ra0, dec0):
 def run_query(df: pd.DataFrame, q: Query, radius_arcsec: float = DEFAULT_RADIUS_ARCSEC,
               include_calibration: bool = False, program: int | None = None,
               log: Callable[[str], None] = lambda s: None,
-              resolutions: dict | None = None) -> pd.DataFrame:
+              resolutions: dict | None = None, raw: bool = False) -> pd.DataFrame:
     """Observations matching one query. Adds `sep_arcsec` and `match` columns.
+
+    `raw=True` searches the raw frames: every entry of the overview is kept
+    (calibration and technical frames too), since raw/ holds them all.
 
     A target name matches by position (cone) or by OBJECT name, also through any
     identifier Sesame knows for the star (HD, BD, V*, ...).
     """
-    sel = df if include_calibration else df[df["science"]]
-    if q.kind == "prog":
+    sel = df if (include_calibration or raw) else df[df["science"]]
+    if q.kind == "night":
+        lo, hi = q.value
+        res = sel[(sel["night"] >= lo) & (sel["night"] <= hi)].copy()
+        res["sep_arcsec"] = np.nan
+        res["match"] = "night"
+        if program is not None:
+            res = res[res["prog_id"] == program]
+    elif q.kind == "prog":
         res = sel[sel["prog_id"] == q.value].copy()
         res["sep_arcsec"] = np.nan
         res["match"] = "program"
@@ -399,12 +444,19 @@ def run_queries(df: pd.DataFrame, queries: Iterable[Query], **kw) -> pd.DataFram
 # ----------------------------------------------------------------------------
 # Local copies
 # ----------------------------------------------------------------------------
+def _raw_path(row) -> Path:
+    """Raw frame of an overview row, under ARCHIVE (which may be mounted elsewhere than /STER)."""
+    name = Path(str(row["filename"])).name
+    return ARCHIVE / str(row["night"]) / "raw" / name if str(row["night"]) not in ("", "nan", "None") \
+        else Path(row["filename"])
+
+
 def product_paths(row: pd.Series, product: str = "merged") -> list[Path]:
     """Archive paths of the file(s) for one observation (may not exist)."""
     night_dir = ARCHIVE / str(row["night"])
     stem = f"{int(row['unseq']):08d}"
     if product == "raw":
-        return [Path(row["filename"])]
+        return [_raw_path(row)]
     if product == "all_reduced":
         try:
             return sorted((night_dir / "reduced").glob(f"{stem}_*"))
@@ -629,19 +681,46 @@ def _local_path(row) -> Path | None:
     return Path(p) if isinstance(p, str) and p else None
 
 
-def reduced_status(obs: pd.DataFrame) -> pd.Series:
+def reduced_status(obs: pd.DataFrame, local_dir: str | Path | None = None,
+                   product: str = "merged") -> pd.Series:
     """'ok' / 'missing' / 'noaccess' for the merged reduced spectrum of each row.
 
+    With ``product="raw"`` it is the raw frame (``filename`` in the overview) that is checked.
+
+    A spectrum counts as available when it is in the archive or, like in
+    :func:`find_spectrum`, as a local copy in ``local_dir/<query>/``.
     One directory listing per night, so it is fast even for large queries.
     """
     import os
     listing: dict[str, set | None] = {}
     out = []
+    if product == "raw":
+        for _, row in obs.iterrows():
+            lp = _local_path(row)
+            if lp is not None:
+                out.append("ok" if lp.is_file() else "missing")
+                continue
+            src = _raw_path(row)
+            loc = (Path(local_dir).expanduser() / str(row["query"]) / src.name
+                   if local_dir and "query" in row.index else None)
+            if loc is not None and loc.is_file():
+                out.append("ok")
+                continue
+            try:
+                out.append("ok" if src.is_file() else "missing")
+            except PermissionError:
+                out.append("noaccess")
+        return pd.Series(out, index=obs.index, name="reduced")
     for _, row in obs.iterrows():
         lp = _local_path(row)
         if lp is not None:
             out.append("ok" if lp.is_file() else "missing")
             continue
+        if local_dir and "query" in row.index:
+            loc = Path(local_dir).expanduser() / str(row["query"]) / product_paths(row, "merged")[0].name
+            if loc.is_file():
+                out.append("ok")
+                continue
         night = str(row["night"])
         if night not in listing:
             try:
@@ -719,6 +798,11 @@ def main(argv=None) -> int:
                     help="coordinates, degrees or sexagesimal (repeatable)")
     ap.add_argument("-p", "--program", action="append", default=[], type=int, metavar="ID",
                     help="program ID (repeatable)")
+    ap.add_argument("-n", "--night", action="append", default=[], metavar="NIGHT",
+                    help="night YYYYMMDD, or a range YYYYMMDD..YYYYMMDD (repeatable)")
+    ap.add_argument("--raw", action="store_true",
+                    help="search the raw frames: calibration frames included, raw files checked "
+                         "and copied (--product raw unless given)")
     ap.add_argument("-l", "--list", metavar="FILE", help="file with one query per line")
     ap.add_argument("--only-program", type=int, metavar="ID",
                     help="restrict target/coordinate results to this program ID")
@@ -732,8 +816,8 @@ def main(argv=None) -> int:
     ap.add_argument("--refresh", action="store_true",
                     help="rebuild the parquet cache of the overview table")
     ap.add_argument("--copy", action="store_true", help="copy the data locally")
-    ap.add_argument("--product", default="merged", choices=list(PRODUCTS),
-                    help="what to copy (default %(default)s)")
+    ap.add_argument("--product", default=None, choices=list(PRODUCTS),
+                    help="what to copy (default merged, or raw with --raw)")
     ap.add_argument("--dry-run", action="store_true", help="show what would be copied")
     ap.add_argument("-o", "--outdir", default=".", help="output directory (default .)")
     ap.add_argument("-d", "--directory", metavar="DIR",
@@ -754,7 +838,7 @@ def main(argv=None) -> int:
                   .to_string(index=False, float_format=lambda x: f"{x:.1f}"))
         return 0
 
-    if a.gui or not (a.target or a.coord or a.program or a.list):
+    if a.gui or not (a.target or a.coord or a.program or a.night or a.list):
         from .gui import main as gui_main
         gui_main()
         return 0
@@ -762,13 +846,19 @@ def main(argv=None) -> int:
     queries = [Query("name", t) for t in a.target]
     queries += [Query("coord", parse_coordinates(c)) for c in a.coord]
     queries += [Query("prog", p) for p in a.program]
+    for n in a.night:
+        nt = parse_night(n)
+        if nt is None:
+            ap.error(f"not a night or night range: {n!r}")
+        queries.append(Query("night", nt))
     if a.list:
         queries += read_query_file(a.list)
 
     df = load_overview(a.overview, refresh=a.refresh)
     print(overview_summary(df), file=sys.stderr)
     obs = run_queries(df, queries, radius_arcsec=a.radius, include_calibration=a.all_modes,
-                      program=a.only_program, log=lambda s: print(s, file=sys.stderr))
+                      program=a.only_program, raw=a.raw,
+                      log=lambda s: print(s, file=sys.stderr))
     if obs.empty:
         print("No observations found.")
         return 1
@@ -782,6 +872,7 @@ def main(argv=None) -> int:
     print("\n" + obs.groupby("query", sort=False).size().to_string(), file=sys.stderr)
 
     if a.copy or a.dry_run:
+        a.product = a.product or ("raw" if a.raw else "merged")
         lists = save_lists(obs, a.outdir, product=a.product) if not a.dry_run else []
         st = copy_observations(obs, a.outdir, a.product, dry_run=a.dry_run)
         print("\n" + st["status"].value_counts().to_string())

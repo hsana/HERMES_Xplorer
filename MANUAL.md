@@ -28,12 +28,18 @@ Type one query per line in the **Queries** box, then **Search**:
 | `BD+39 4926` | target name: resolved to coordinates, then cone search + match on the OBJECT name **or any identifier SIMBAD knows** (HD, BD, V*, …) |
 | `341.5468 40.1073` or `22:46:11.2 +40:06:26` | coordinates (degrees or sexagesimal) |
 | `prog:10` | every observation of program 10 |
+| `night:20250822` or `20250822` | every frame of one night (YYYYMMDD) |
+| `20250822..20250901` | every frame of a range of nights (`night:…` prefix optional) |
 
-Text after a `#` is ignored, so the example lines in the box work as they are once you remove the leading `#`. Options: **Radius** (arcsec, default 10), **Only program ID**, **Include calibrations**. **Load query file…** reads a text file with the same syntax.
+Text after a `#` is ignored, so the example lines in the box work as they are once you remove the leading `#`. Options: **Radius** (arcsec, default 10), **Only program ID**, **Include calibrations**, **Search raw frames**. **Load query file…** reads a text file with the same syntax.
 
-The table shows the observations. **Green** rows have a reduced spectrum in the archive; **red** rows do not (or you have no read access).
+**Search raw frames** lists every entry of the overview for the query, calibration and technical frames included (raw/ holds them all; a night query is the natural way to see a whole night). The green/red colour then tells whether the **raw file** exists, and *Copy* switches to `raw`. On the command line: `-n 20250822..20250901` and `--raw`.
+
+The table shows the observations. **Green** rows have a reduced spectrum in the archive (or in the output directory); **red** rows do not (or you have no read access).
 
 **S/N column:** press **Compute S/N** (selected rows, or all). It is `SNR65` from the FITS header when present, otherwise an estimate from the flux, shown with `~` (approximate, can read high; prefer the header value). Values are cached in `~/.cache/hermes/`.
+
+**For Daniel** menu (top of the window): *Check whether this version is up to date…* compares the installed version, and for a git checkout also the current commit, with the GitHub repository (needs an internet connection) and tells you how to update. *Installed version* shows the version number.
 
 ## 4. Working from a directory instead of the archive
 

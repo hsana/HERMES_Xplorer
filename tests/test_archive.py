@@ -245,3 +245,60 @@ def test_reduced_status_and_copy(fake_archive, tmp_path):
     assert ha.copy_observations(obs, out, "merged")["status"].value_counts().to_dict() == {"exists": 2, "missing": 1}
     dry = ha.copy_observations(obs, tmp_path / "other", "merged", dry_run=True)
     assert "would copy" in set(dry["status"]) and not (tmp_path / "other").exists()
+
+
+def test_reduced_status_sees_local_copies(fake_archive, tmp_path, monkeypatch):
+    """Rows whose spectrum exists only as a local copy are available too (not red)."""
+    df = ha.load_overview()
+    obs = ha.run_queries(df, [ha.Query("prog", 10)])
+    out = tmp_path / "out"
+    ha.copy_observations(obs, out, "merged")
+    monkeypatch.setattr(ha, "ARCHIVE", tmp_path / "gone")   # archive no longer reachable
+    assert ha.reduced_status(obs).tolist() == ["missing"] * 3
+    assert ha.reduced_status(obs, out).tolist() == ["ok", "ok", "missing"]
+
+
+# ---- nights and raw frames -----------------------------------------------------
+@pytest.mark.parametrize("text,value", [
+    ("night:20200101", ("20200101", "20200101")),
+    ("20200101", ("20200101", "20200101")),
+    ("n 2020-01-02", ("20200102", "20200102")),
+    ("20200101..20200103", ("20200101", "20200103")),
+    ("night:20200103-20200101", ("20200101", "20200103")),     # reversed range is sorted
+    ("20200101 20200102   # two nights", ("20200101", "20200102")),
+])
+def test_parse_night_queries(text, value):
+    q = ha.parse_query(text)
+    assert q.kind == "night" and q.value == value
+
+
+def test_night_labels_and_program_ids_unchanged():
+    assert ha.Query("night", ("20200101", "20200101")).label == "night_20200101"
+    assert ha.Query("night", ("20200101", "20200103")).label == "night_20200101_20200103"
+    assert ha.parse_query("1234").kind == "prog"        # short integers are still program IDs
+    assert ha.parse_query("night:2020013x") is None or ha.parse_query("night:2020013x").kind == "name"
+
+
+def test_night_query_and_raw_search(fake_archive):
+    df = ha.load_overview()
+    one = ha.run_query(df, ha.parse_query("night:20200101"))
+    assert one["unseq"].tolist() == [1001] and set(one["match"]) == {"night"}   # calibration hidden
+    rng = ha.run_query(df, ha.parse_query("20200101..20200103"))
+    assert rng["unseq"].tolist() == [1001, 1002, 1003]
+    only = ha.run_query(df, ha.parse_query("20200101..20200104"), program=5)
+    assert only["unseq"].tolist() == [2001]
+    raw = ha.run_query(df, ha.parse_query("night:20200101"), raw=True)           # + the BIAS frame
+    assert sorted(raw["unseq"]) == [1001, 3001]
+    # raw availability: only the files that exist, and local copies count
+    (fake_archive / "20200101" / "raw" / "1001_HRF_OBJ.fits").write_bytes(b"x")
+    assert dict(zip(raw["unseq"], ha.reduced_status(raw, product="raw"))) == {1001: "ok", 3001: "missing"}
+    out = ha.copy_observations(raw, fake_archive.parent / "copies", "raw")
+    assert out["status"].value_counts().to_dict() == {"copied": 1, "missing": 1}
+    assert (fake_archive.parent / "copies" / "night_20200101" / "1001_HRF_OBJ.fits").is_file()
+
+
+def test_cli_night_and_raw(fake_archive, capsys):
+    assert ha.main(["-n", "20200101..20200102", "--raw"]) == 0
+    assert "1001" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        ha.main(["-n", "not-a-night"])

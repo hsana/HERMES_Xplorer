@@ -12,12 +12,15 @@ import numpy as np
 import pandas as pd
 
 from . import archive as ha
+from . import update as hupdate
 
 HINT = """# One query per line:
 #   BD+39 4926            # target name (resolved with Sesame)
 #   341.5468 40.1073      # RA Dec in degrees
 #   22:46:11.2 +40:06:26  # RA Dec sexagesimal
 #   prog:10               # program ID
+#   night:20250822        # every frame of one night (YYYYMMDD)
+#   20250822..20250901    # a range of nights
 """
 TABLE_COLS = ["query", "unseq", "date-avg", "object", "prog_id", "obsmode",
               "exptime", "airmass", "snr", "sep_arcsec", "match"]
@@ -336,6 +339,7 @@ class App(tk.Tk):
         self.search_info: dict = {}
         self.q: queue.Queue = queue.Queue()
         self._build()
+        self._build_menu()
         self._busy("Loading overview table…")
         threading.Thread(target=self._load, daemon=True).start()
         self.after(100, self._poll)
@@ -369,6 +373,7 @@ class App(tk.Tk):
         self.radius = tk.StringVar(value=str(ha.DEFAULT_RADIUS_ARCSEC))
         self.only_prog = tk.StringVar()
         self.calib = tk.BooleanVar(value=False)
+        self.raw = tk.BooleanVar(value=False)
         self.product = tk.StringVar(value="merged")
         self.outdir = tk.StringVar(value=str(Path.home() / "HERMES_data"))
         r = 0
@@ -378,6 +383,8 @@ class App(tk.Tk):
             r += 1
         ttk.Checkbutton(right, text="Include calibrations", variable=self.calib).grid(
             row=r, column=0, columnspan=2, sticky="w"); r += 1
+        ttk.Checkbutton(right, text="Search raw frames", variable=self.raw,
+                        command=self._raw_toggled).grid(row=r, column=0, columnspan=2, sticky="w"); r += 1
         ttk.Label(right, text="Copy").grid(row=r, column=0, sticky="w")
         ttk.Combobox(right, textvariable=self.product, values=list(ha.PRODUCTS), width=12,
                      state="readonly").grid(row=r, column=1, sticky="w", pady=2); r += 1
@@ -448,6 +455,19 @@ class App(tk.Tk):
         self.b_snr.configure(state=st)
         self.b_batch.configure(state=st)
 
+    def _build_menu(self):
+        bar = tk.Menu(self)
+        m = tk.Menu(bar, tearoff=False)
+        m.add_command(label="Check whether this version is up to date…", command=self._check_update)
+        m.add_command(label="Installed version", command=lambda: messagebox.showinfo(
+            "HERMES Xplorer", f"Installed version: {hupdate.__version__}\nRepository: github.com/{hupdate.REPO}"))
+        bar.add_cascade(label="For Daniel", menu=m)
+        self.configure(menu=bar)
+
+    def _check_update(self):
+        self._log("Checking GitHub for a newer version…")
+        threading.Thread(target=lambda: self.q.put(("update", hupdate.check())), daemon=True).start()
+
     def _browse(self):
         d = filedialog.askdirectory(initialdir=self.outdir.get() if Path(self.outdir.get()).exists() else None)
         if d:
@@ -501,6 +521,13 @@ class App(tk.Tk):
         except Exception as e:
             self.q.put(("fatal", str(e)))
 
+    def _raw_toggled(self):
+        """Raw search: all frames are listed and the raw files are what is checked and copied."""
+        if self.raw.get():
+            self.product.set("raw")
+        elif self.product.get() == "raw":
+            self.product.set("merged")
+
     def _search(self):
         qs = self._queries()
         if not qs:
@@ -514,11 +541,13 @@ class App(tk.Tk):
             return
         self._busy("Searching…")
         self.prog.configure(mode="indeterminate"); self.prog.start(15)
+        raw, calib = self.raw.get(), self.calib.get()
+        self.status_product = "raw" if raw else "merged"
 
         def work():
             try:
                 obs = ha.run_queries(self.df, qs, radius_arcsec=radius, program=prog,
-                                     include_calibration=self.calib.get(),
+                                     include_calibration=calib, raw=raw,
                                      log=lambda s: self.q.put(("log", s)))
                 self.q.put(("found", obs))
             except Exception as e:
@@ -594,9 +623,9 @@ class App(tk.Tk):
             self.q.put(("plotted", ok))
         threading.Thread(target=work, daemon=True).start()
 
-    def _status_work(self, obs):
+    def _status_work(self, obs, local=None, product="merged"):
         try:
-            self.q.put(("reduced", (obs, ha.reduced_status(obs))))
+            self.q.put(("reduced", (obs, ha.reduced_status(obs, local, product))))
         except Exception as e:
             self.q.put(("log", f"Could not check reduced files: {e}"))
 
@@ -664,6 +693,11 @@ class App(tk.Tk):
                 elif kind == "spectrum":
                     if self.plotwin.winfo_exists():
                         self.plotwin.add(*p)
+                elif kind == "update":
+                    self._log(p["message"])
+                    show = messagebox.showinfo if p["status"] in ("up_to_date", "ahead") else messagebox.showwarning
+                    extra = f"\n\nTo update:\n  {p['how_to_update']}" if p["status"] == "update_available" else ""
+                    show("For Daniel: version check", p["message"] + extra)
                 elif kind == "snr_row":
                     pass
                 elif kind == "snr_done":
@@ -695,7 +729,9 @@ class App(tk.Tk):
                     self._log(f"{len(p)} observations ({counts or 'none'})")
                     self._idle(f"{len(p)} observations")
                     if len(p):
-                        threading.Thread(target=self._status_work, args=(p,), daemon=True).start()
+                        threading.Thread(target=self._status_work, args=(p, self.outdir.get().strip() or None,
+                                               getattr(self, "status_product", "merged")),
+                                         daemon=True).start()
                 elif kind == "reduced":
                     obs_id, st = p
                     if obs_id is self.obs:           # ignore results of an older search
