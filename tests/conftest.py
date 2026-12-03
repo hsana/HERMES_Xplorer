@@ -32,6 +32,22 @@ def write_spectrum(path, flux, obj="STAR", bjd=2450000.0, date="2020-01-01T00:00
     fits.PrimaryHDU(np.asarray(flux, dtype="f8"), header=hdr).writeto(path, overwrite=True)
 
 
+def write_eso_spectrum(path, flux, unit="nm", obj="HD93250", instrume="UVES", snr=120.0, column="FLUX",
+                       specsys="TOPOCENT", mjd=55982.5):
+    """ESO Phase 3 layout: empty primary HDU + one-row binary table with WAVE and a flux column."""
+    scale = {"nm": 0.1, "angstrom": 1.0}[unit]
+    n = len(flux)
+    wave = (LAM * scale)[:n]
+    hdr = fits.Header()
+    hdr.update({"OBJECT": obj, "INSTRUME": instrume, "DATE-OBS": "2012-02-25T08:06:06.174",
+                "MJD-OBS": mjd, "EXPTIME": 180.0, "SNR": snr, "SPECSYS": specsys,
+                "PROG_ID": "088.D-0424(D)", "RA": 161.19, "DEC": -59.57, "PRODCATG": "SCIENCE.SPECTRUM"})
+    cols = [fits.Column(name="WAVE", format=f"{n}D", unit=unit, array=wave[None, :]),
+            fits.Column(name=column, format=f"{n}D", array=np.asarray(flux, dtype="f8")[None, :])]
+    fits.HDUList([fits.PrimaryHDU(header=hdr),
+                  fits.BinTableHDU.from_columns(cols, name="SPECTRUM")]).writeto(path, overwrite=True)
+
+
 OVERVIEW_HEADER = ("#unseq prog_id obsmode bvcor observer object ra dec bjd exptime pmtotal date-avg airmass filename\n"
                    "#i i a20 >f8 a50 a50 >f8 >f8 >f8 >f8 >f8 a30 >f8 a200\n")
 

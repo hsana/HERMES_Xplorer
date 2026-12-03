@@ -508,7 +508,7 @@ class App(tk.Tk):
 
     def _open_dir(self):
         """Use spectra already on disk instead of an archive query."""
-        d = filedialog.askdirectory(title="Directory with HERMES spectra (.fits)", parent=self)
+        d = filedialog.askdirectory(title="Directory with spectra (HERMES, or ESO Phase 3 .fits)", parent=self)
         if not d:
             return
         recursive = messagebox.askyesno("Open directory", "Also search subdirectories?", parent=self)
@@ -518,7 +518,7 @@ class App(tk.Tk):
             try:
                 df = ha.scan_directory(d, recursive)
                 if df.empty:
-                    self.q.put(("error", f"No 1-D HERMES spectra found in {d}"))
+                    self.q.put(("error", f"No 1-D HERMES or ESO Phase 3 spectra found in {d}"))
                 else:
                     self.q.put(("log", f"{len(df)} spectra read from {d}"))
                     self.q.put(("found", df))

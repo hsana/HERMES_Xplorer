@@ -45,6 +45,12 @@ The table shows the observations. **Click a column heading to sort on it** (numb
 
 **Open spectra from a directory…** reads every 1-D HERMES FITS file in a folder (optionally including subfolders), using the FITS headers. Plot, S/N, normalise, line preview, stack and batch then work on those files. *Copy data locally* is not needed in this mode.
 
+**Spectra from other observatories.** ESO Phase 3 spectra (the `ADP.*.fits` files of FEROS, UVES, GIRAFFE, X-shooter, …; for instance a folder such as `/STER/GaiaBH/archive/spectra/ESO_spectra/HD_93250_5350383460949215232`, with *Also search subdirectories* ticked so the instrument folders are read) are recognised too and used exactly like HERMES spectra (plot, normalise, line preview, stack). The table's `obsmode` column then holds the instrument and `prog_id` the ESO programme. Things to know:
+- Wavelengths are converted to Å from the table's unit. They are used as given: ESO files do not all say whether they are air or vacuum (HERMES wavelengths are air), so compare lines across instruments with care.
+- The velocity frame differs between files (header `SPECSYS`: BARYCENT for FEROS, HELIOCEN for GIRAFFE, TOPOCENT for UVES and X-shooter). Do not align or stack spectra from different frames without correcting them first.
+- The `FLUX` column is used, or `FLUX_REDUCED` (ADU) when `FLUX` is empty. Pixels with exactly zero flux are padding and shown as gaps.
+- S/N is the header `SNR`; times come from `MJD-OBS` (start of exposure, UTC). Normalised ESO spectra are saved as a WAVE/FLUX table and can be reloaded.
+
 ## 5. Copying data
 
 Set **Copy** (what to copy) and **Output dir**, select rows (or none for all), press **Copy data locally**. Files go to `<Output dir>/<star or prog_N>/` with a `.list` file and a `provenance.json` recording the query, radius, resolved coordinates, overview table, product and tool version. Products: `merged` (default), `merged_var`, `raw`, `all_reduced`. Existing files are skipped.

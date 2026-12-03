@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from hermes_xplorer import archive as ha
-from conftest import LAM, synth_flux, write_spectrum
+from conftest import write_eso_spectrum, LAM, synth_flux, write_spectrum
 
 SESAME_TEXT = """# HD 36861\t#Q1
 #=Sca=Simbad (CfA, via client/server):    1   160ms
@@ -302,3 +302,53 @@ def test_cli_night_and_raw(fake_archive, capsys):
     assert "1001" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         ha.main(["-n", "not-a-night"])
+
+
+# ---- ESO Phase 3 spectra (other observatories) -----------------------------------
+def _eso_tree(tmp_path):
+    star = tmp_path / "ESO_spectra" / "HD_93250_123"
+    for inst, unit, col in (("UVES", "angstrom", "FLUX"), ("GIRAFFE", "nm", "FLUX_REDUCED")):
+        (star / inst).mkdir(parents=True)
+        fl = synth_flux(seed=3)
+        fl[:5] = 0.0                                   # padding, as in real UVES files
+        write_eso_spectrum(star / inst / f"ADP.2020-06-09T13:44:19.{inst[:3]}.fits", fl, unit=unit,
+                           instrume=inst, column=col, specsys="HELIOCEN" if inst == "GIRAFFE" else "TOPOCENT")
+    (star / "readme.txt").write_text("not fits")
+    return star
+
+
+def test_scan_directory_reads_eso_spectra_recursively(tmp_path):
+    star = _eso_tree(tmp_path)
+    assert ha.scan_directory(star).empty                    # instrument folders: needs recursion
+    df = ha.scan_directory(star, recursive=True)
+    assert sorted(df["obsmode"]) == ["GIRAFFE", "UVES"]     # the instrument shows in `obsmode`
+    assert set(df["query"]) == {"HD_93250_123"} and set(df["night"]) == {"UVES", "GIRAFFE"}
+    assert (df["snr"] == 120.0).all() and set(df["snr_src"]) == {"header"}
+    assert df["unseq"].is_unique and (df["unseq"] < 0).all()
+    assert df["bjd"].iloc[0] == pytest.approx(2400000.5 + 55982.5)
+    assert df["prog_id"].iloc[0] == "088.D-0424(D)" and bool(df["reduced"].eq("ok").all())
+
+
+def test_read_eso_spectrum_units_columns_and_padding(tmp_path):
+    star = _eso_tree(tmp_path)
+    for inst, col in (("UVES", "FLUX"), ("GIRAFFE", "FLUX_REDUCED")):
+        w, f, info = ha.read_spectrum(next((star / inst).glob("*.fits")))
+        assert w[0] == pytest.approx(LAM[0]) and np.all(np.diff(w) > 0)    # nm converted to Angstrom
+        assert info["FLUX_COLUMN"] == col and info["INSTRUME"] == inst
+        assert np.isnan(f[:5]).all() and np.isfinite(f[5:]).all()          # zero padding -> NaN
+    assert ha.read_spectrum(next((star / "GIRAFFE").glob("*.fits")))[2]["SPECSYS"] == "HELIOCEN"
+
+
+def test_eso_spectrum_normalises_and_round_trips(tmp_path):
+    from hermes_xplorer import norm
+    star = _eso_tree(tmp_path)
+    src = next((star / "UVES").glob("*.fits"))
+    w, f, _ = ha.read_spectrum(src)
+    anchors = norm.compute_anchors(w, f, dict(norm.DEFAULT_PARAMS))
+    nf, _ = norm.normalise(w, f, anchors, "pchip")
+    out = tmp_path / "norm.fits"
+    norm.save_normalised(out, w, nf, src, anchors, "pchip")
+    w2, f2, info = ha.read_spectrum(out)                       # written as a WAVE/FLUX table, reloads
+    assert info["NORMALISED"] is True and np.allclose(w2, w)
+    assert np.allclose(f2[np.isfinite(f2)], nf[np.isfinite(nf)])
+    assert np.nanmedian(f2) == pytest.approx(1.0, abs=0.05)

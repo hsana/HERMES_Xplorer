@@ -525,15 +525,68 @@ def is_normalised_header(hd) -> bool:
         return False
 
 
-def read_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Wavelength (Angstrom), flux and a few header values of a 1-D HERMES FITS spectrum.
+# ESO Phase 3 spectra (ADP.*.fits): empty primary HDU, one-row binary table with array columns
+_WAVE_TO_ANGSTROM = {"angstrom": 1.0, "a": 1.0, "nm": 10.0, "um": 1e4, "micron": 1e4}
 
-    The merged products are sampled in log(wavelength); CTYPE1 decides.
+
+def _eso_columns(names) -> bool:
+    return "WAVE" in names and any(n.startswith("FLUX") for n in names)
+
+
+def read_eso_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Wavelength (Angstrom), flux and header values of an ESO Phase 3 spectrum.
+
+    The wavelength unit is taken from the table (nm for GIRAFFE and X-shooter, Angstrom
+    for FEROS and UVES). `FLUX` is used when it holds data, otherwise `FLUX_REDUCED`
+    (which is in ADU). Pixels with exactly zero flux are padding and become NaN.
+    Wavelengths are used as given: ESO files do not all say whether they are air or
+    vacuum, and `SPECSYS` (BARYCENT, HELIOCEN or TOPOCENT) is the velocity frame.
     """
     from astropy.io import fits
     with fits.open(path) as hdul:
         hd = hdul[0].header
-        flux = np.asarray(hdul[0].data, dtype=float).ravel()
+        tab = hdul[1]
+        names = list(tab.columns.names)
+        unit = str(tab.columns["WAVE"].unit or "angstrom").strip().lower()
+        wave = np.asarray(tab.data["WAVE"][0], dtype=float).ravel() * _WAVE_TO_ANGSTROM.get(unit, 1.0)
+        col = None
+        for cand in ("FLUX", "FLUX_REDUCED"):
+            if cand in names:
+                v = np.asarray(tab.data[cand][0], dtype=float).ravel()
+                if np.any(np.isfinite(v) & (v != 0)):
+                    col, flux = cand, v
+                    break
+        if col is None:
+            raise ValueError("no flux column with data")
+    flux = np.where(flux == 0, np.nan, flux)
+    ok = np.isfinite(wave)
+    wave, flux = wave[ok], flux[ok]
+    order = np.argsort(wave)
+    wave, flux = wave[order], flux[order]
+    info = {k: hd.get(k) for k in ("OBJECT", "DATE-OBS", "MJD-OBS", "EXPTIME", "SNR", "INSTRUME",
+                                   "SPECSYS", "PROG_ID")}
+    info["DATE-AVG"] = hd.get("DATE-OBS")
+    info["FLUX_COLUMN"] = col
+    info["NORMALISED"] = is_normalised_header(hd)
+    return wave, flux, info
+
+
+def read_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Wavelength (Angstrom), flux and a few header values of a 1-D FITS spectrum.
+
+    HERMES merged products are sampled in log(wavelength); CTYPE1 decides. ESO Phase 3
+    spectra (a binary table with WAVE and FLUX columns) are read by read_eso_spectrum.
+    """
+    from astropy.io import fits
+    with fits.open(path) as hdul:
+        hd = hdul[0].header
+        if hdul[0].data is None and len(hdul) > 1 and _eso_columns(hdul[1].columns.names):
+            eso = True
+        else:
+            eso = False
+            flux = np.asarray(hdul[0].data, dtype=float).ravel()
+    if eso:
+        return read_eso_spectrum(path)
     i = np.arange(flux.size)
     x = hd["CRVAL1"] + (i + 1 - hd.get("CRPIX1", 1.0)) * hd["CDELT1"]
     wave = np.exp(x) if "log" in str(hd.get("CTYPE1", "")).lower() else x
@@ -631,12 +684,44 @@ def compute_snr(obs: pd.DataFrame, local_dir: str | Path | None = None,
     return out
 
 
+def _eso_row(f: Path, hd0, label: str, i: int) -> dict | None:
+    """Table row for an ESO Phase 3 spectrum (None when the file is not one)."""
+    from astropy.io import fits
+    if hd0.get("NAXIS") != 0:
+        return None
+    try:
+        hd1 = fits.getheader(f, 1)
+    except Exception:
+        return None
+    names = {str(v).upper() for k, v in hd1.items() if k.startswith("TTYPE")}
+    if not _eso_columns(names):
+        return None
+    snr = hd0.get("SNR")
+    has_snr = isinstance(snr, (int, float)) and np.isfinite(snr) and snr > 0
+    mjd = hd0.get("MJD-OBS")
+    return {
+        "query": label, "unseq": -(i + 1), "prog_id": str(hd0.get("PROG_ID", "")),
+        "obsmode": str(hd0.get("INSTRUME", "")), "bvcor": np.nan, "observer": "",
+        "object": str(hd0.get("OBJECT", f.stem)), "ra": hd0.get("RA", np.nan),
+        "dec": hd0.get("DEC", np.nan),
+        "bjd": float(mjd) + 2400000.5 if isinstance(mjd, (int, float)) else np.nan,
+        "exptime": hd0.get("EXPTIME", np.nan), "pmtotal": np.nan,
+        "date-avg": str(hd0.get("DATE-OBS", "")), "airmass": hd0.get("AIRMASS", np.nan),
+        "filename": str(f), "night": f.parent.name, "science": True,
+        "_norm": normalize_name(hd0.get("OBJECT", "")), "sep_arcsec": np.nan,
+        "match": "local", "snr": float(snr) if has_snr else np.nan,
+        "snr_src": "header" if has_snr else "", "reduced": "ok", "path": str(f),
+        "normalised": is_normalised_header(hd0)}
+
+
 def scan_directory(directory: str | Path, recursive: bool = False,
                    pattern: str = "*.fits") -> pd.DataFrame:
-    """Observation table for 1-D HERMES spectra found in a local directory.
+    """Observation table for 1-D spectra found in a local directory.
 
+    HERMES merged spectra and ESO Phase 3 spectra (FEROS, UVES, GIRAFFE, X-shooter, ...,
+    the ADP.*.fits files) are recognised; for ESO files `obsmode` holds the instrument.
     Same columns as an archive query (`query` is the directory name), plus `path`.
-    Only the FITS headers are read. Files that are not 1-D log/linear spectra are skipped.
+    Only the FITS headers are read. Other files are skipped.
     """
     from astropy.io import fits
     d = Path(directory).expanduser()
@@ -651,6 +736,9 @@ def scan_directory(directory: str | Path, recursive: bool = False,
         try:
             hd = fits.getheader(f)
             if hd.get("NAXIS") != 1 or "CRVAL1" not in hd or "CDELT1" not in hd:
+                eso = _eso_row(f, hd, label, i)
+                if eso is not None:
+                    rows.append(eso)
                 continue
         except Exception:
             continue
@@ -821,7 +909,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="show what would be copied")
     ap.add_argument("-o", "--outdir", default=".", help="output directory (default .)")
     ap.add_argument("-d", "--directory", metavar="DIR",
-                    help="list the HERMES spectra in a local directory instead of querying the archive")
+                    help="list the HERMES or ESO Phase 3 spectra in a local directory instead of querying the archive")
     ap.add_argument("--recursive", action="store_true", help="with --directory: include subdirectories")
     ap.add_argument("--gui", action="store_true", help="open the GUI")
     a = ap.parse_args(argv)

@@ -580,7 +580,15 @@ def save_normalised(out, wave, nflux, src_path=None, anchors=(), kind="pchip"):
         with fits.open(src_path) as h:
             hdr = h[0].header.copy()
         hdr["HISTORY"] = f"Continuum-normalised with hermes_xplorer.norm ({kind}, {len(anchors)} anchors)"
-        fits.PrimaryHDU(np.asarray(nflux, dtype="f8"), header=hdr).writeto(out, overwrite=True)
+        if "CRVAL1" not in hdr:            # no wavelength WCS (ESO Phase 3 table): keep a WAVE/FLUX table
+            n = len(wave)
+            cols = [fits.Column(name="WAVE", format=f"{n}D", unit="angstrom",
+                                array=np.asarray(wave, dtype="f8")[None, :]),
+                    fits.Column(name="FLUX", format=f"{n}D", array=np.asarray(nflux, dtype="f8")[None, :])]
+            fits.HDUList([fits.PrimaryHDU(header=hdr),
+                          fits.BinTableHDU.from_columns(cols, name="SPECTRUM")]).writeto(out, overwrite=True)
+        else:
+            fits.PrimaryHDU(np.asarray(nflux, dtype="f8"), header=hdr).writeto(out, overwrite=True)
     else:
         np.savetxt(out.with_suffix(".txt") if out.suffix.lower() == ".fits" else out,
                    np.column_stack([wave, nflux]), fmt="%.5f %.6f",
