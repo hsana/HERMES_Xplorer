@@ -26,6 +26,18 @@ TABLE_COLS = ["query", "unseq", "date-avg", "object", "prog_id", "obsmode",
               "exptime", "airmass", "snr", "sep_arcsec", "match"]
 
 
+def sort_key(text):
+    """Key for sorting table cells: numbers by value (a leading '~' is ignored), text
+    alphabetically; empty cells are sorted apart so they can be put last."""
+    t = str(text).strip()
+    if not t:
+        return (2, 0.0, "")
+    try:
+        return (0, float(t.lstrip("~")), "")
+    except ValueError:
+        return (1, 0.0, t.lower())
+
+
 class PlotWindow(tk.Toplevel):
     """Matplotlib window with the spectra of the clicked observations."""
 
@@ -337,6 +349,7 @@ class App(tk.Tk):
         self.df: pd.DataFrame | None = None
         self.obs = pd.DataFrame()
         self.search_info: dict = {}
+        self.sort_state = None                      # (column, descending) of the table
         self.q: queue.Queue = queue.Queue()
         self._build()
         self._build_menu()
@@ -415,7 +428,7 @@ class App(tk.Tk):
         mid.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(mid, columns=TABLE_COLS, show="headings", selectmode="extended")
         for c in TABLE_COLS:
-            self.tree.heading(c, text=c)
+            self.tree.heading(c, text=c, command=lambda c=c: self._sort_by(c))
             self.tree.column(c, width=90 if c not in ("object", "date-avg", "query") else 150,
                              anchor="w")
         self.tree.bind("<Double-1>", self._plot_clicked)
@@ -454,6 +467,26 @@ class App(tk.Tk):
         self.b_plot.configure(state=st)
         self.b_snr.configure(state=st)
         self.b_batch.configure(state=st)
+
+    def _sort_by(self, col, descending=None):
+        """Sort the table on a column; click again to reverse. Row identity (and so the
+        selection, colours and everything that works on the rows) is unaffected."""
+        if descending is None:
+            descending = (self.sort_state == (col, False))
+        items = [(sort_key(self.tree.set(i, col)), i) for i in self.tree.get_children("")]
+        filled = [x for x in items if x[0][0] < 2]
+        empty = [x for x in items if x[0][0] == 2]
+        filled.sort(key=lambda x: x[0], reverse=descending)
+        for pos, (_, iid) in enumerate(filled + empty):          # empty cells always last
+            self.tree.move(iid, "", pos)
+        self.sort_state = (col, descending)
+        for c in TABLE_COLS:
+            self.tree.heading(c, text=c + (("  ▼" if descending else "  ▲") if c == col else ""))
+
+    def _reset_sort_marks(self):
+        self.sort_state = None
+        for c in TABLE_COLS:
+            self.tree.heading(c, text=c)
 
     def _build_menu(self):
         bar = tk.Menu(self)
@@ -720,6 +753,7 @@ class App(tk.Tk):
                     self.prog.stop(); self.prog.configure(mode="determinate", value=0)
                     self.obs = p
                     self.tree.delete(*self.tree.get_children())
+                    self._reset_sort_marks()
                     for i, row in p.iterrows():
                         vals = [("" if pd.isna(row[c]) else
                                  f"{row[c]:.2f}" if c == "sep_arcsec" else

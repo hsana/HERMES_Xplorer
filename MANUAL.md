@@ -35,7 +35,7 @@ Text after a `#` is ignored, so the example lines in the box work as they are on
 
 **Search raw frames** lists every entry of the overview for the query, calibration and technical frames included (raw/ holds them all; a night query is the natural way to see a whole night). The green/red colour then tells whether the **raw file** exists, and *Copy* switches to `raw`. On the command line: `-n 20250822..20250901` and `--raw`.
 
-The table shows the observations. **Green** rows have a reduced spectrum in the archive (or in the output directory); **red** rows do not (or you have no read access).
+The table shows the observations. **Click a column heading to sort on it** (numbers by value, text alphabetically; click again to reverse, ▲/▼ shows the order; empty cells stay last). Sorting does not change the selection or the colours, and *Batch normalise* then follows the displayed order. A new search resets the order. **Green** rows have a reduced spectrum in the archive (or in the output directory); **red** rows do not (or you have no read access).
 
 **S/N column:** press **Compute S/N** (selected rows, or all). It is `SNR65` from the FITS header when present, otherwise an estimate from the flux, shown with `~` (approximate, can read high; prefer the header value). Values are cached in `~/.cache/hermes/`.
 

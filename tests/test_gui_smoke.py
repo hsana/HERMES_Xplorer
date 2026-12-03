@@ -272,3 +272,38 @@ def test_for_daniel_menu_and_raw_option(root, fake_archive, monkeypatch):
         assert set(app.obs["reduced"]) <= {"missing", "ok"}
     finally:
         app.destroy()
+
+
+def test_table_sorts_on_columns(root, fake_archive):
+    app = gui.App()
+    try:
+        t0 = time.time()
+        while app.df is None and time.time() - t0 < 30:
+            app.update(); time.sleep(0.05)
+        obs = ha.run_queries(app.df, [ha.Query("prog", 10)])
+        app.q.put(("found", obs))
+        t0 = time.time()
+        while len(app.tree.get_children()) < 3 and time.time() - t0 < 10:
+            app.update(); time.sleep(0.05)
+        col = lambda c: [app.tree.set(i, c) for i in app.tree.get_children()]
+        app._sort_by("unseq")
+        assert col("unseq") == ["1001", "1002", "1003"]
+        app._sort_by("unseq")                                   # second click reverses
+        assert col("unseq") == ["1003", "1002", "1001"]
+        assert "▼" in app.tree.heading("unseq", "text")
+        app._sort_by("snr")                                     # empty S/N cells stay last
+        assert col("snr")[-1] == ""
+        app._sort_by("snr", descending=True)
+        assert col("snr")[-1] == ""
+        # row identity is preserved: the iid still indexes self.obs
+        first = app.tree.get_children()[0]
+        assert str(app.obs.iloc[int(first)]["unseq"]) == app.tree.set(first, "unseq")
+        app._sort_by("object")
+        assert app.tree.heading("unseq", "text") == "unseq"
+    finally:
+        app.destroy()
+
+
+def test_sort_key_orders_numbers_and_text():
+    keys = ["10", "9", "~55.0", "", "abc", "Abd", "2.5"]
+    assert sorted(keys, key=gui.sort_key) == ["2.5", "9", "10", "~55.0", "abc", "Abd", ""]
