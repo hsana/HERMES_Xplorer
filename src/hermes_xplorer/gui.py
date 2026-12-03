@@ -22,8 +22,16 @@ HINT = """# One query per line:
 #   night:20250822        # every frame of one night (YYYYMMDD)
 #   20250822..20250901    # a range of nights
 """
-TABLE_COLS = ["query", "unseq", "date-avg", "object", "prog_id", "obsmode",
+TABLE_COLS = ["query", "unseq", "date-avg", "object", "ra", "dec", "prog_id", "obsmode",
               "exptime", "airmass", "snr", "sep_arcsec", "match"]
+
+
+def fmt_coord(v) -> str:
+    """RA or Dec in degrees with 5 decimals; anything else (a sexagesimal string) as it is."""
+    try:
+        return f"{float(v):.5f}"
+    except (TypeError, ValueError):
+        return str(v)
 
 
 def sort_key(text):
@@ -36,6 +44,17 @@ def sort_key(text):
         return (0, float(t.lstrip("~")), "")
     except ValueError:
         return (1, 0.0, t.lower())
+
+
+def sort_tree(tree, cols, col, descending):
+    """Reorder a Treeview on one column (numbers by value, empty cells last) and mark the heading."""
+    items = [(sort_key(tree.set(i, col)), i) for i in tree.get_children("")]
+    filled = sorted((x for x in items if x[0][0] < 2), key=lambda x: x[0], reverse=descending)
+    empty = [x for x in items if x[0][0] == 2]
+    for pos, (_, iid) in enumerate(filled + empty):
+        tree.move(iid, "", pos)
+    for c in cols:
+        tree.heading(c, text=c + (("  ▼" if descending else "  ▲") if c == col else ""))
 
 
 class PlotWindow(tk.Toplevel):
@@ -380,6 +399,7 @@ class App(tk.Tk):
         ttk.Button(bar, text="Clear", command=lambda: self.text.delete("1.0", "end")).pack(side="left", padx=4)
         self.b_dir = ttk.Button(bar, text="Open spectra from a directory…", command=self._open_dir)
         self.b_dir.pack(side="left", padx=12)
+        ttk.Button(bar, text="Other archives (ESO, CFHT, MAST)…", command=self._other_archives).pack(side="left")
 
         right = ttk.LabelFrame(top, text="Options", padding=6)
         right.pack(side="left", fill="y", padx=(8, 0))
@@ -473,20 +493,16 @@ class App(tk.Tk):
         selection, colours and everything that works on the rows) is unaffected."""
         if descending is None:
             descending = (self.sort_state == (col, False))
-        items = [(sort_key(self.tree.set(i, col)), i) for i in self.tree.get_children("")]
-        filled = [x for x in items if x[0][0] < 2]
-        empty = [x for x in items if x[0][0] == 2]
-        filled.sort(key=lambda x: x[0], reverse=descending)
-        for pos, (_, iid) in enumerate(filled + empty):          # empty cells always last
-            self.tree.move(iid, "", pos)
+        sort_tree(self.tree, TABLE_COLS, col, descending)
         self.sort_state = (col, descending)
-        for c in TABLE_COLS:
-            self.tree.heading(c, text=c + (("  ▼" if descending else "  ▲") if c == col else ""))
 
     def _reset_sort_marks(self):
         self.sort_state = None
         for c in TABLE_COLS:
             self.tree.heading(c, text=c)
+
+    def _other_archives(self):
+        ArchivesDialog(self)
 
     def _build_menu(self):
         bar = tk.Menu(self)
@@ -757,6 +773,7 @@ class App(tk.Tk):
                     for i, row in p.iterrows():
                         vals = [("" if pd.isna(row[c]) else
                                  f"{row[c]:.2f}" if c == "sep_arcsec" else
+                                 fmt_coord(row[c]) if c in ("ra", "dec") else
                                  self._fmt_snr(row[c], row["snr_src"]) if c == "snr" else row[c]) for c in TABLE_COLS]
                         self.tree.insert("", "end", iid=str(i), values=vals)
                     counts = ", ".join(f"{k}: {v}" for k, v in p.groupby("query", sort=False).size().items())
@@ -788,6 +805,169 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(100, self._poll)
+
+
+ARCH_COLS = ["archive", "obsmode", "object", "ra", "dec", "date-avg", "exptime", "snr", "wmin", "wmax", "public",
+             "filename"]
+
+
+class ArchivesDialog(tk.Toplevel):
+    """Search ESO, CFHT (ESPaDOnS) and MAST for the targets of the main window and retrieve spectra."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        from . import vo
+        self.app, self.vo = app, vo
+        self.title("Other archives")
+        self.geometry("1100x560")
+        self.q: queue.Queue = queue.Queue()
+        self.res = pd.DataFrame(columns=vo.RESULT_COLUMNS)
+        self.status = None
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text="Searches the names and coordinates in the query box of the main window "
+                            "(radius from its options).").pack(anchor="w")
+        self.use = {}
+        for key, svc in vo.SERVICES.items():
+            self.use[key] = tk.BooleanVar(value=True)
+            ttk.Checkbutton(top, text=f"{svc.name}: {svc.description}", variable=self.use[key]).pack(anchor="w")
+        bar = ttk.Frame(self, padding=(8, 0))
+        bar.pack(fill="x")
+        self.b_search = ttk.Button(bar, text="Search", command=self._search)
+        self.b_search.pack(side="left")
+        self.b_get = ttk.Button(bar, text="Retrieve selected (or all)…", command=self._retrieve, state="disabled")
+        self.b_get.pack(side="left", padx=6)
+        self.b_open = ttk.Button(bar, text="Open retrieved spectra in the main window", command=self._open,
+                                 state="disabled")
+        self.b_open.pack(side="left")
+        self.msg = tk.StringVar(value="Nothing is downloaded by a search. Spectra still in their proprietary "
+                                      "period are listed but cannot be retrieved.")
+        ttk.Label(self, textvariable=self.msg, wraplength=1050, padding=(8, 4)).pack(fill="x")
+        mid = ttk.Frame(self, padding=8)
+        mid.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(mid, columns=ARCH_COLS, show="headings", selectmode="extended")
+        self.sort_state = None
+        for c in ARCH_COLS:
+            self.tree.heading(c, text=c, command=lambda c=c: self._sort(c))
+            self.tree.column(c, width=150 if c in ("filename", "date-avg", "object") else 80, anchor="w")
+        sy = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sy.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sy.pack(side="left", fill="y")
+        self.after(200, self._poll)
+
+    def _sort(self, col):
+        desc = self.sort_state == (col, False)
+        sort_tree(self.tree, ARCH_COLS, col, desc)
+        self.sort_state = (col, desc)
+
+    def _search(self):
+        queries = [x for x in self.app._queries() if x.kind in ("name", "coord")]
+        if not queries:
+            messagebox.showinfo("Other archives", "Type a target name or coordinates in the query box of "
+                                                  "the main window first.", parent=self)
+            return
+        services = [k for k, v in self.use.items() if v.get()]
+        try:
+            radius = float(self.app.radius.get())
+        except ValueError:
+            messagebox.showerror("Other archives", "The radius must be a number.", parent=self)
+            return
+        self.b_search.configure(state="disabled")
+        self.msg.set("Searching… (ESO can take a minute)")
+
+        def work():
+            try:
+                res = self.vo.search_queries(queries, services, radius, log=lambda s: self.q.put(("log", s)))
+                self.q.put(("found", res))
+            except Exception as e:
+                self.q.put(("error", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _retrieve(self):
+        sel = self.tree.selection()
+        rows = self.res.iloc[[int(i) for i in sel]] if sel else self.res
+        public = rows[rows["public"]]
+        out = self.app.outdir.get().strip()
+        if public.empty or not out:
+            messagebox.showinfo("Other archives", "No public spectrum to retrieve." if public.empty
+                                else "Set the output directory in the main window first.", parent=self)
+            return
+        per = ", ".join(f"{k}: {v}" for k, v in public.groupby("archive").size().items())
+        known = public["size"].dropna().sum() / 1e6
+        if not messagebox.askyesno("Retrieve spectra", f"Download {len(public)} public spectra ({per}) to\n{out}/<target>/<archive>/ ?\n\n"
+                                   + (f"About {known:.0f} MB for the ones whose size is known. " if known else "")
+                                   + f"{len(rows) - len(public)} proprietary spectra are skipped.", parent=self):
+            return
+        self.b_get.configure(state="disabled")
+        self.msg.set(f"Downloading {len(public)} spectra…")
+
+        def work():
+            try:
+                st = self.vo.retrieve(public, out, progress=lambda i, n, s: self.q.put(("progress", (i, n, s))))
+                self.q.put(("done", st))
+            except Exception as e:
+                self.q.put(("error", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _open(self):
+        out = Path(self.app.outdir.get().strip()).expanduser()
+        stars = sorted({out / q for q in self.res["query"].unique() if (out / q).is_dir()})
+        frames = []
+        for d in stars:
+            try:
+                frames.append(ha.scan_directory(d, recursive=True))
+            except Exception as e:
+                self.msg.set(f"Cannot read {d}: {e}")
+        frames = [f for f in frames if len(f)]
+        if not frames:
+            self.msg.set("No readable spectrum found in the retrieved folders.")
+            return
+        df = pd.concat(frames, ignore_index=True)
+        self.app.q.put(("log", f"{len(df)} spectra read from the retrieved folders"))
+        self.app.q.put(("found", df))
+        self.app.lift()
+
+    def _poll(self):
+        try:
+            while True:
+                kind, p = self.q.get_nowait()
+                if kind == "log":
+                    self.app._log(p)
+                    self.msg.set(p)
+                elif kind == "found":
+                    self.b_search.configure(state="normal")
+                    self.res = p.reset_index(drop=True)
+                    self.tree.delete(*self.tree.get_children())
+                    for i, r in self.res.iterrows():
+                        vals = [("" if pd.isna(r[c]) else f"{r[c]:.0f}" if c in ("wmin", "wmax") else
+                                 fmt_coord(r[c]) if c in ("ra", "dec") else
+                                 f"{r[c]:.1f}" if c in ("exptime", "snr") else
+                                 ("yes" if r[c] else "proprietary") if c == "public" else r[c]) for c in ARCH_COLS]
+                        self.tree.insert("", "end", iid=str(i), values=vals)
+                    self.sort_state = None
+                    n_pub = int(self.res["public"].sum()) if len(self.res) else 0
+                    self.msg.set(f"{len(self.res)} spectra found, {n_pub} public. Select rows and press Retrieve "
+                                 "(none selected = all public ones).")
+                    self.b_get.configure(state="normal" if n_pub else "disabled")
+                elif kind == "progress":
+                    i, n, s = p
+                    self.msg.set(f"Downloading {i}/{n}: {s}")
+                elif kind == "done":
+                    self.status = p
+                    vc = p["status"].value_counts().to_dict()
+                    self.app._log(f"Retrieved to {self.app.outdir.get()}: {vc}")
+                    self.msg.set(f"Done: {vc}")
+                    self.b_get.configure(state="normal")
+                    self.b_open.configure(state="normal" if self.vo.folders(p) else "disabled")
+                elif kind == "error":
+                    self.b_search.configure(state="normal")
+                    self.b_get.configure(state="normal")
+                    self.msg.set("ERROR: " + p)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(200, self._poll)
 
 
 def main():

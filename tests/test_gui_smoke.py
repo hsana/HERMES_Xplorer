@@ -307,3 +307,79 @@ def test_table_sorts_on_columns(root, fake_archive):
 def test_sort_key_orders_numbers_and_text():
     keys = ["10", "9", "~55.0", "", "abc", "Abd", "2.5"]
     assert sorted(keys, key=gui.sort_key) == ["2.5", "9", "10", "~55.0", "abc", "Abd", ""]
+
+
+def test_other_archives_dialog_search_retrieve_open(root, fake_archive, monkeypatch, tmp_path):
+    from hermes_xplorer import vo
+    from test_vo import FakeNet, _Ctx
+    from conftest import write_eso_spectrum
+    spec = tmp_path / "one.fits"
+    write_eso_spectrum(spec, synth_flux(seed=2), unit="angstrom", instrume="UVES")
+    blob = spec.read_bytes()
+
+    class Net(FakeNet):
+        def __call__(self, req, timeout):
+            url = req.full_url
+            if "dataportal.eso.org" in url:
+                return _Ctx(blob)
+            return super().__call__(req, timeout)
+
+    monkeypatch.setattr(vo, "_open", Net())
+    monkeypatch.setattr(vo.time, "sleep", lambda s: None)
+    asked = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda t, m, **k: asked.append(m) or True)
+    app = gui.App()
+    try:
+        t0 = time.time()
+        while app.df is None and time.time() - t0 < 30:
+            app.update(); time.sleep(0.05)
+        app.outdir.set(str(tmp_path / "out"))
+        app.text.delete("1.0", "end"); app.text.insert("1.0", "161.1875 -59.5651\n")
+        dlg = gui.ArchivesDialog(app)
+        for k in ("cadc", "mast"):
+            dlg.use[k].set(False)
+        dlg._search()
+        t0 = time.time()
+        while not len(dlg.tree.get_children()) and time.time() - t0 < 20:
+            app.update(); time.sleep(0.05)
+        assert len(dlg.tree.get_children()) == 2
+        pub = {dlg.tree.set(i, "obsmode"): dlg.tree.set(i, "public") for i in dlg.tree.get_children()}
+        assert pub == {"UVES": "yes", "FEROS": "proprietary"}
+        dlg._sort("obsmode")
+        assert [dlg.tree.set(i, "obsmode") for i in dlg.tree.get_children()] == ["FEROS", "UVES"]
+        dlg._retrieve()                                      # nothing selected = every public spectrum
+        t0 = time.time()
+        while dlg.status is None and time.time() - t0 < 20:
+            app.update(); time.sleep(0.05)
+        assert "1 public spectra" in asked[0] and "1 proprietary" in asked[0]
+        assert dlg.status["status"].tolist() == ["copied"]
+        assert (tmp_path / "out" / "coord_161.18750_-59.56510" / "ESO" / "ADP.2012-A.fits").is_file()
+        dlg._open()                                          # the retrieved file is read like any other
+        t0 = time.time()
+        while "reduced" not in app.obs and time.time() - t0 < 20:
+            app.update(); time.sleep(0.05)
+        assert app.obs["obsmode"].tolist() == ["UVES"] and app.obs["night"].tolist() == ["ESO"]
+        dlg.destroy()
+    finally:
+        app.destroy()
+
+
+def test_tables_show_ra_dec_columns(root, fake_archive):
+    assert "ra" in gui.TABLE_COLS and "dec" in gui.TABLE_COLS and "ra" in gui.ARCH_COLS and "dec" in gui.ARCH_COLS
+    assert gui.fmt_coord(341.5) == "341.50000" and gui.fmt_coord("22:46:11") == "22:46:11"
+    app = gui.App()
+    try:
+        t0 = time.time()
+        while app.df is None and time.time() - t0 < 30:
+            app.update(); time.sleep(0.05)
+        obs = ha.run_queries(app.df, [ha.Query("prog", 10)])
+        app.q.put(("found", obs))
+        t0 = time.time()
+        while len(app.tree.get_children()) < 3 and time.time() - t0 < 10:
+            app.update(); time.sleep(0.05)
+        first = app.tree.get_children()[0]
+        assert app.tree.set(first, "ra") == "341.50000" and app.tree.set(first, "dec") == "40.10000"
+        app._sort_by("ra", descending=True)                        # numeric sort works on the new columns
+        assert [app.tree.set(i, "ra") for i in app.tree.get_children()] == ["341.50020", "341.50010", "341.50000"]
+    finally:
+        app.destroy()

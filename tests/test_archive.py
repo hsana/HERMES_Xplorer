@@ -352,3 +352,56 @@ def test_eso_spectrum_normalises_and_round_trips(tmp_path):
     assert info["NORMALISED"] is True and np.allclose(w2, w)
     assert np.allclose(f2[np.isfinite(f2)], nf[np.isfinite(nf)])
     assert np.nanmedian(f2) == pytest.approx(1.0, abs=0.05)
+
+
+# ---- ESPaDOnS, HST/IUE/FUSE tables, order merging ---------------------------------
+def test_merge_orders_removes_overlaps_and_sorts():
+    a = (np.linspace(10, 20, 11), np.full(11, 1.0))
+    b = (np.linspace(18, 30, 13), np.full(13, 2.0))             # overlaps a on 18-20
+    c = (np.linspace(0, 8, 9), np.full(9, 0.0))                 # given out of order
+    w, f = ha.merge_orders([a, b, c])
+    assert np.all(np.diff(w) > 0) and w[0] == 0 and w[-1] == 30
+    assert set(f[w < 19]) <= {0.0, 1.0} and set(f[w > 19]) == {2.0}   # each keeps its side of the overlap
+    assert ha.merge_orders([])[0].size == 0
+
+
+def test_espadons_reader_and_scan(tmp_path):
+    from conftest import write_espadons
+    d = tmp_path / "HD_148937" / "CFHT"
+    d.mkdir(parents=True)
+    write_espadons(d / "1075687i.fits")
+    w, f, info = ha.read_spectrum(d / "1075687i.fits")
+    assert w[0] == pytest.approx(4000.0) and w[-1] == pytest.approx(4300.0, abs=1e-3)   # nm -> Angstrom
+    assert np.all(np.diff(w) > 0)                                  # overlapping orders joined, no duplicates
+    assert np.nanmin(f) < 0.8 and np.nanmax(f) <= 1.0 + 1e-6      # the normalised block, not the raw one
+    assert info["NORMALISED"] is True and info["INSTRUME"] == "ESPaDOnS" and info["SPECSYS"] == "HELIOCEN"
+    df = ha.scan_directory(tmp_path / "HD_148937", recursive=True)
+    assert df["obsmode"].tolist() == ["ESPaDOnS"] and df["normalised"].tolist() == [True]
+    assert df["night"].tolist() == ["CFHT"] and df["date-avg"].tolist() == ["2009-05-03"]
+    assert df["bjd"].iloc[0] == pytest.approx(54954.5256 + 2400000.5)
+
+
+def test_table_meta_reads_ivoa_spectrum_headers_and_hst_echelle(tmp_path):
+    from astropy.io import fits
+    # IUE / FUSE style: the metadata sits in the table header, with TSTART as the MJD
+    ext = fits.Header({"OBJECT": "HD 93250", "DATE-OBS": "1978-05-25T18:51:00", "EXPOSURE": 26.494,
+                       "TSTART": 43654.285, "RA": 161.18, "DEC": -59.56, "DER_SNR": 28.2, "INSTRUME": "SWP",
+                       "SPECSYS": "TOPOCENT"})
+    m = ha.table_meta(fits.Header({"TELESCOP": "IUE"}), ext)
+    assert (m["object"], m["exptime"], m["snr"], m["instrument"]) == ("HD 93250", 26.494, 28.2, "SWP")
+    assert m["mjd"] == 43654.285 and m["date"].startswith("1978-05-25") and m["specsys"] == "TOPOCENT"
+    # HST: TARGNAME, MJD-BEG and XPOSURE in the table header, grating in the primary header
+    m = ha.table_meta(fits.Header({"TARGNAME": "HD 93250", "INSTRUME": "STIS", "GRATING": "E140H", "PROPOSID": 16285}),
+                      fits.Header({"DATE-BEG": "2021-02-27T02:43:04", "MJD-BEG": 59272.11, "XPOSURE": 506.0}))
+    assert (m["object"], m["instrument"], m["exptime"], m["prog"]) == ("HD 93250", "STIS/E140H", 506.0, 16285)
+    # a multi-row table (echelle orders, listed red to blue, overlapping) comes out as one monotonic spectrum
+    from conftest import LAM
+    n = 100
+    rows = [np.linspace(1700 - 20 * k, 1720 - 20 * k + 2, n) for k in range(3)]            # 2 A overlaps
+    cols = [fits.Column(name="WAVELENGTH", format=f"{n}D", unit="Angstroms", array=np.array(rows)),
+            fits.Column(name="FLUX", format=f"{n}E", array=np.ones((3, n)))]
+    out = tmp_path / "x1d.fits"
+    fits.HDUList([fits.PrimaryHDU(header=fits.Header({"TARGNAME": "S", "INSTRUME": "STIS", "OPT_ELEM": "E140M"})),
+                  fits.BinTableHDU.from_columns(cols, name="SCI")]).writeto(out)
+    w, f, info = ha.read_spectrum(out)
+    assert np.all(np.diff(w) > 0) and w[0] == pytest.approx(1660) and info["INSTRUME"] == "STIS/E140M"

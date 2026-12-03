@@ -48,6 +48,23 @@ def write_eso_spectrum(path, flux, unit="nm", obj="HD93250", instrume="UVES", sn
                   fits.BinTableHDU.from_columns(cols, name="SPECTRUM")]).writeto(path, overwrite=True)
 
 
+def write_espadons(path, obj="HD 148937"):
+    """ESPaDOnS 'i' product: 12 rows = 4 blocks of (wavelength nm, intensity, error); the first block
+    is the continuum-normalised intensity. Three orders, the middle one overlapping its neighbours."""
+    orders = [np.linspace(400.0, 410.0, 200), np.linspace(409.0, 420.0, 220), np.linspace(419.0, 430.0, 220)]
+    wave = np.concatenate(orders)
+    norm_i = 1.0 - 0.3 * np.exp(-0.5 * ((wave - 410.0) / 0.1) ** 2)
+    unnorm = norm_i * (2.0 + 0.01 * (wave - 400.0))
+    err = np.full_like(wave, 0.01)
+    block_n = [wave, norm_i, err]
+    block_u = [wave * (1 + 3e-6), unnorm, err]
+    data = np.vstack(block_n + block_u + block_n + block_u).astype("f4")
+    hdr = fits.Header()
+    hdr.update({"OBJECT": obj, "INSTRUME": "ESPaDOnS", "DATE-OBS": "2009-05-03", "MJD-OBS": 54954.5256,
+                "EXPTIME": 680.0})
+    fits.PrimaryHDU(data, header=hdr).writeto(path, overwrite=True)
+
+
 OVERVIEW_HEADER = ("#unseq prog_id obsmode bvcor observer object ra dec bjd exptime pmtotal date-avg airmass filename\n"
                    "#i i a20 >f8 a50 a50 >f8 >f8 >f8 >f8 >f8 a30 >f8 a200\n")
 

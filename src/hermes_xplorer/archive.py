@@ -19,6 +19,7 @@ Command line examples
   hermes-archive -c "341.5468 40.1073" -r 20
   hermes-archive -p 10 -p 23 --copy -o ~/HERMES_data
   hermes-archive -l queries.txt --copy --product merged
+  hermes-archive -t "HD 93250" --archives eso mast --retrieve -o ~/HERMES_data   # other observatories
 
 Query file: one query per line; "#" starts a comment.
   BD+39 4926            -> target name
@@ -525,49 +526,165 @@ def is_normalised_header(hd) -> bool:
         return False
 
 
-# ESO Phase 3 spectra (ADP.*.fits): empty primary HDU, one-row binary table with array columns
-_WAVE_TO_ANGSTROM = {"angstrom": 1.0, "a": 1.0, "nm": 10.0, "um": 1e4, "micron": 1e4}
+# Spectra stored as a binary table with array columns: ESO Phase 3 (ADP.*.fits: one row, columns
+# WAVE and FLUX), HST x1d (columns WAVELENGTH and FLUX, one row per echelle order or segment).
+_WAVE_TO_ANGSTROM = {"angstrom": 1.0, "angstroms": 1.0, "a": 1.0, "nm": 10.0, "um": 1e4, "micron": 1e4}
+_WAVE_COLUMNS = ("WAVE", "WAVELENGTH")
 
 
 def _eso_columns(names) -> bool:
-    return "WAVE" in names and any(n.startswith("FLUX") for n in names)
+    names = {str(n).upper() for n in names}
+    return bool(names & set(_WAVE_COLUMNS)) and any(n.startswith("FLUX") for n in names)
+
+
+def _table_hdu(hdul):
+    """First binary-table HDU that holds a wavelength and a flux column (None if there is none)."""
+    for h in hdul[1:]:
+        if getattr(h, "columns", None) is not None and _eso_columns(h.columns.names):
+            return h
+    return None
+
+
+def _first(keys, *headers, valid=None):
+    """First value found under any of `keys` in the headers (None when absent or not valid)."""
+    for k in keys:
+        for hd in headers:
+            v = hd.get(k)
+            if v is not None and v != "" and (valid is None or valid(v)):
+                return v
+    return None
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and np.isfinite(v)
+
+
+def table_meta(hd0, hd1) -> dict:
+    """Object, date, MJD, exposure, coordinates, S/N, instrument and programme of a table
+    spectrum, whatever the archive calls them (ESO, HST, and the IVOA 'Spectrum' tables of
+    IUE and FUSE keep theirs in the table header)."""
+    hs = (hd0, hd1)
+    mjd = _first(("MJD-OBS", "MJD-BEG", "EXPSTART", "TSTART"), *hs, valid=lambda v: _num(v) and 0 < v < 100000)
+    date = _first(("DATE-OBS", "DATE-BEG"), *hs)
+    if date is None:
+        d = _first(("TDATEOBS", "DATEOBS"), *hs)
+        t = _first(("TTIMEOBS", "TIMEOBS"), *hs)
+        date = f"{d} {t}" if d and t else d
+    if date is None and mjd is not None:
+        date = (dt.datetime(1858, 11, 17) + dt.timedelta(days=float(mjd))).isoformat(timespec="seconds")
+    inst = _first(("INSTRUME",), *hs)
+    mode = _first(("OPT_ELEM", "GRATING"), *hs)
+    return {
+        "object": _first(("OBJECT", "TARGNAME"), *hs),
+        "date": str(date) if date is not None else "", "mjd": float(mjd) if mjd is not None else np.nan,
+        "exptime": _first(("EXPTIME", "TEXPTIME", "EXPOSURE", "XPOSURE"), *hs, valid=_num),
+        "ra": _first(("RA", "RA_TARG", "TARG_RA"), *hs, valid=_num),
+        "dec": _first(("DEC", "DEC_TARG", "TARG_DEC"), *hs, valid=_num),
+        "snr": _first(("SNR", "DER_SNR"), *hs, valid=lambda v: _num(v) and v > 0),
+        "instrument": f"{inst}/{mode}" if inst and mode else inst,
+        "prog": _first(("PROG_ID", "PROPOSID"), *hs), "specsys": _first(("SPECSYS",), *hs),
+    }
+
+
+def merge_orders(segments) -> tuple[np.ndarray, np.ndarray]:
+    """Join (wavelength, flux) segments, e.g. echelle orders, into one spectrum sorted by wavelength.
+
+    Segments are ordered by their first wavelength; where two neighbours overlap, each
+    keeps its side of the middle of the overlap, so no wavelength appears twice.
+    """
+    segs = [(np.asarray(w, float), np.asarray(f, float)) for w, f in segments if len(w)]
+    segs.sort(key=lambda t: t[0][0])
+    out = []
+    for w, f in segs:
+        if out and w[0] < out[-1][0][-1]:
+            mid = 0.5 * (w[0] + out[-1][0][-1])
+            pw, pf = out[-1]
+            keep = pw <= mid
+            out[-1] = (pw[keep], pf[keep])
+            take = w > mid
+            w, f = w[take], f[take]
+        if len(w):
+            out.append((w, f))
+    if not out:
+        return np.array([]), np.array([])
+    return np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out])
 
 
 def read_eso_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Wavelength (Angstrom), flux and header values of an ESO Phase 3 spectrum.
+    """Wavelength (Angstrom), flux and header values of a table spectrum (ESO Phase 3, HST x1d).
 
     The wavelength unit is taken from the table (nm for GIRAFFE and X-shooter, Angstrom
-    for FEROS and UVES). `FLUX` is used when it holds data, otherwise `FLUX_REDUCED`
-    (which is in ADU). Pixels with exactly zero flux are padding and become NaN.
-    Wavelengths are used as given: ESO files do not all say whether they are air or
-    vacuum, and `SPECSYS` (BARYCENT, HELIOCEN or TOPOCENT) is the velocity frame.
+    for FEROS, UVES and HST). `FLUX` is used when it holds data, otherwise `FLUX_REDUCED`
+    (ADU). Tables with several rows (echelle orders) are concatenated and sorted by
+    wavelength; overlapping orders are not merged. Pixels with exactly zero flux are
+    padding and become NaN. Wavelengths are used as given: the files do not all say whether
+    they are air or vacuum, and `SPECSYS` (BARYCENT, HELIOCEN or TOPOCENT) is the velocity frame.
     """
     from astropy.io import fits
     with fits.open(path) as hdul:
         hd = hdul[0].header
-        tab = hdul[1]
+        tab = _table_hdu(hdul)
+        if tab is None:
+            raise ValueError("no wavelength/flux table in the file")
         names = list(tab.columns.names)
-        unit = str(tab.columns["WAVE"].unit or "angstrom").strip().lower()
-        wave = np.asarray(tab.data["WAVE"][0], dtype=float).ravel() * _WAVE_TO_ANGSTROM.get(unit, 1.0)
-        col = None
+        wname = next(n for n in names if n.upper() in _WAVE_COLUMNS)
+        unit = str(tab.columns[wname].unit or "angstrom").strip().lower()
+        w2 = np.atleast_2d(np.asarray(tab.data[wname], dtype=float)) * _WAVE_TO_ANGSTROM.get(unit, 1.0)
+        col, f2 = None, None
         for cand in ("FLUX", "FLUX_REDUCED"):
             if cand in names:
-                v = np.asarray(tab.data[cand][0], dtype=float).ravel()
+                v = np.atleast_2d(np.asarray(tab.data[cand], dtype=float))
                 if np.any(np.isfinite(v) & (v != 0)):
-                    col, flux = cand, v
+                    col, f2 = cand, v
                     break
         if col is None:
             raise ValueError("no flux column with data")
-    flux = np.where(flux == 0, np.nan, flux)
-    ok = np.isfinite(wave)
-    wave, flux = wave[ok], flux[ok]
-    order = np.argsort(wave)
-    wave, flux = wave[order], flux[order]
-    info = {k: hd.get(k) for k in ("OBJECT", "DATE-OBS", "MJD-OBS", "EXPTIME", "SNR", "INSTRUME",
-                                   "SPECSYS", "PROG_ID")}
-    info["DATE-AVG"] = hd.get("DATE-OBS")
+        meta = table_meta(hd, tab.header)
+    segs = []
+    for w, f in zip(w2, f2):                     # one segment per row (echelle order)
+        ok = np.isfinite(w)
+        w, f = w[ok], np.where(f[ok] == 0, np.nan, f[ok])
+        o = np.argsort(w, kind="stable")
+        segs.append((w[o], f[o]))
+    wave, flux = merge_orders(segs)
+    info = {"OBJECT": meta["object"], "DATE-OBS": meta["date"], "MJD-OBS": meta["mjd"],
+            "EXPTIME": meta["exptime"], "SNR": meta["snr"], "INSTRUME": meta["instrument"],
+            "SPECSYS": meta["specsys"], "PROG_ID": meta["prog"]}
+    info["DATE-AVG"] = meta["date"]
     info["FLUX_COLUMN"] = col
     info["NORMALISED"] = is_normalised_header(hd)
+    return wave, flux, info
+
+
+def _is_espadons(hd, data) -> bool:
+    """CFHT ESPaDOnS 'i' product from CADC: 2-D image of 12 rows (blocks of wavelength, intensity, error)."""
+    return (str(hd.get("INSTRUME", "")).upper().startswith("ESPADONS") and data is not None
+            and np.ndim(data) == 2 and np.shape(data)[0] in (6, 12))
+
+
+def read_espadons_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Wavelength (Angstrom) and intensity of an ESPaDOnS 'i' file (Upena / Libre-ESpRIT).
+
+    Rows 0-2 hold the wavelength (nm), the continuum-normalised intensity and its error; the
+    normalised intensity is returned (the file's next rows hold the unnormalised intensity
+    with its own wavelengths). Orders are joined at the middle of their overlaps. The
+    wavelengths are corrected for the Earth's motion (heliocentric) by the pipeline.
+    """
+    from astropy.io import fits
+    with fits.open(path) as hdul:
+        hd = hdul[0].header
+        a = np.asarray(hdul[0].data, dtype=float)
+    w, f = a[0] * 10.0, a[1]                     # nm -> Angstrom
+    ok = np.isfinite(w) & np.isfinite(f)
+    w, f = w[ok], f[ok]
+    cuts = np.flatnonzero(np.diff(w) < 0) + 1    # a wavelength that goes back marks the next order
+    wave, flux = merge_orders(zip(np.split(w, cuts), np.split(f, cuts)))
+    info = {"OBJECT": hd.get("OBJECT"), "DATE-OBS": hd.get("DATE-OBS"), "MJD-OBS": hd.get("MJD-OBS"),
+            "EXPTIME": hd.get("EXPTIME"), "SNR": None, "INSTRUME": hd.get("INSTRUME"),
+            "SPECSYS": "HELIOCEN", "PROG_ID": hd.get("RUNID", hd.get("PROP_ID"))}
+    info["DATE-AVG"] = hd.get("DATE-OBS")
+    info["FLUX_COLUMN"] = "normalised intensity (Upena)"
+    info["NORMALISED"] = True
     return wave, flux, info
 
 
@@ -580,13 +697,17 @@ def read_spectrum(path: str | Path) -> tuple[np.ndarray, np.ndarray, dict]:
     from astropy.io import fits
     with fits.open(path) as hdul:
         hd = hdul[0].header
-        if hdul[0].data is None and len(hdul) > 1 and _eso_columns(hdul[1].columns.names):
-            eso = True
+        if hdul[0].data is None and len(hdul) > 1 and _table_hdu(hdul) is not None:
+            kind = "table"
+        elif _is_espadons(hd, hdul[0].data):
+            kind = "espadons"
         else:
-            eso = False
+            kind = "hermes"
             flux = np.asarray(hdul[0].data, dtype=float).ravel()
-    if eso:
+    if kind == "table":
         return read_eso_spectrum(path)
+    if kind == "espadons":
+        return read_espadons_spectrum(path)
     i = np.arange(flux.size)
     x = hd["CRVAL1"] + (i + 1 - hd.get("CRPIX1", 1.0)) * hd["CDELT1"]
     wave = np.exp(x) if "log" in str(hd.get("CTYPE1", "")).lower() else x
@@ -685,32 +806,48 @@ def compute_snr(obs: pd.DataFrame, local_dir: str | Path | None = None,
 
 
 def _eso_row(f: Path, hd0, label: str, i: int) -> dict | None:
-    """Table row for an ESO Phase 3 spectrum (None when the file is not one)."""
+    """Table row for a table spectrum, ESO Phase 3 or HST x1d (None when the file is not one)."""
     from astropy.io import fits
+    if hd0.get("NAXIS") == 2 and _is_espadons(hd0, np.empty((hd0.get("NAXIS2", 0), 1))):
+        mjd = hd0.get("MJD-OBS")
+        return {
+            "query": label, "unseq": -(i + 1), "prog_id": str(hd0.get("RUNID", "")),
+            "obsmode": str(hd0.get("INSTRUME", "")), "bvcor": np.nan, "observer": "",
+            "object": str(hd0.get("OBJECT", f.stem)), "ra": hd0.get("RA_DEG", np.nan),
+            "dec": hd0.get("DEC_DEG", np.nan),
+            "bjd": float(mjd) + 2400000.5 if isinstance(mjd, (int, float)) else np.nan,
+            "exptime": hd0.get("EXPTIME", np.nan), "pmtotal": np.nan,
+            "date-avg": str(hd0.get("DATE-OBS", "")), "airmass": np.nan,
+            "filename": str(f), "night": f.parent.name, "science": True,
+            "_norm": normalize_name(hd0.get("OBJECT", "")), "sep_arcsec": np.nan,
+            "match": "local", "snr": np.nan, "snr_src": "", "reduced": "ok", "path": str(f),
+            "normalised": True}
     if hd0.get("NAXIS") != 0:
         return None
+    hd1 = None
     try:
-        hd1 = fits.getheader(f, 1)
+        with fits.open(f) as hdul:
+            tab = _table_hdu(hdul)
+            if tab is not None:
+                hd1 = tab.header
     except Exception:
         return None
-    names = {str(v).upper() for k, v in hd1.items() if k.startswith("TTYPE")}
-    if not _eso_columns(names):
+    if hd1 is None:
         return None
-    snr = hd0.get("SNR")
-    has_snr = isinstance(snr, (int, float)) and np.isfinite(snr) and snr > 0
-    mjd = hd0.get("MJD-OBS")
+    m = table_meta(hd0, hd1)
+    obj = m["object"] or f.stem
     return {
-        "query": label, "unseq": -(i + 1), "prog_id": str(hd0.get("PROG_ID", "")),
-        "obsmode": str(hd0.get("INSTRUME", "")), "bvcor": np.nan, "observer": "",
-        "object": str(hd0.get("OBJECT", f.stem)), "ra": hd0.get("RA", np.nan),
-        "dec": hd0.get("DEC", np.nan),
-        "bjd": float(mjd) + 2400000.5 if isinstance(mjd, (int, float)) else np.nan,
-        "exptime": hd0.get("EXPTIME", np.nan), "pmtotal": np.nan,
-        "date-avg": str(hd0.get("DATE-OBS", "")), "airmass": hd0.get("AIRMASS", np.nan),
+        "query": label, "unseq": -(i + 1), "prog_id": str(m["prog"] or ""),
+        "obsmode": str(m["instrument"] or ""), "bvcor": np.nan, "observer": "",
+        "object": str(obj), "ra": m["ra"] if m["ra"] is not None else np.nan,
+        "dec": m["dec"] if m["dec"] is not None else np.nan,
+        "bjd": m["mjd"] + 2400000.5 if np.isfinite(m["mjd"]) else np.nan,
+        "exptime": m["exptime"] if m["exptime"] is not None else np.nan, "pmtotal": np.nan,
+        "date-avg": m["date"], "airmass": hd0.get("AIRMASS", np.nan),
         "filename": str(f), "night": f.parent.name, "science": True,
-        "_norm": normalize_name(hd0.get("OBJECT", "")), "sep_arcsec": np.nan,
-        "match": "local", "snr": float(snr) if has_snr else np.nan,
-        "snr_src": "header" if has_snr else "", "reduced": "ok", "path": str(f),
+        "_norm": normalize_name(obj), "sep_arcsec": np.nan,
+        "match": "local", "snr": float(m["snr"]) if m["snr"] is not None else np.nan,
+        "snr_src": "header" if m["snr"] is not None else "", "reduced": "ok", "path": str(f),
         "normalised": is_normalised_header(hd0)}
 
 
@@ -718,8 +855,9 @@ def scan_directory(directory: str | Path, recursive: bool = False,
                    pattern: str = "*.fits") -> pd.DataFrame:
     """Observation table for 1-D spectra found in a local directory.
 
-    HERMES merged spectra and ESO Phase 3 spectra (FEROS, UVES, GIRAFFE, X-shooter, ...,
-    the ADP.*.fits files) are recognised; for ESO files `obsmode` holds the instrument.
+    HERMES merged spectra, ESO Phase 3 spectra (FEROS, UVES, GIRAFFE, X-shooter, ...,
+    the ADP.*.fits files) and HST x1d tables are recognised; for the latter `obsmode`
+    holds the instrument.
     Same columns as an archive query (`query` is the directory name), plus `path`.
     Only the FITS headers are read. Other files are skipped.
     """
@@ -727,7 +865,8 @@ def scan_directory(directory: str | Path, recursive: bool = False,
     d = Path(directory).expanduser()
     if not d.is_dir():
         raise NotADirectoryError(str(d))
-    files = sorted(d.rglob(pattern) if recursive else d.glob(pattern))
+    pats = [pattern] if pattern != "*.fits" else ["*.fits", "*.fit", "*.fits.gz", "*.fit.gz"]
+    files = sorted({f for pt in pats for f in (d.rglob(pt) if recursive else d.glob(pt))})
     label = Query("name", d.name or "local").label
     rows = []
     for i, f in enumerate(files):
@@ -911,6 +1050,10 @@ def main(argv=None) -> int:
     ap.add_argument("-d", "--directory", metavar="DIR",
                     help="list the HERMES or ESO Phase 3 spectra in a local directory instead of querying the archive")
     ap.add_argument("--recursive", action="store_true", help="with --directory: include subdirectories")
+    ap.add_argument("--archives", nargs="+", choices=["eso", "cadc", "mast"], metavar="ARCH",
+                    help="search these other archives (eso, cadc = CFHT ESPaDOnS, mast = HST/IUE/FUSE) for the "
+                         "-t/-c targets instead of HERMES; add --retrieve to download the public spectra")
+    ap.add_argument("--retrieve", action="store_true", help="with --archives: download the spectra to --outdir")
     ap.add_argument("--gui", action="store_true", help="open the GUI")
     a = ap.parse_args(argv)
 
@@ -933,6 +1076,21 @@ def main(argv=None) -> int:
 
     queries = [Query("name", t) for t in a.target]
     queries += [Query("coord", parse_coordinates(c)) for c in a.coord]
+    if a.archives:
+        from . import vo
+        qs = queries + [q for q in read_query_file(a.list) if q.kind in ("name", "coord")] if a.list else queries
+        res = vo.search_queries(qs, a.archives, a.radius, log=lambda s: print(s, file=sys.stderr))
+        if res.empty:
+            print("No spectra found.")
+            return 1
+        with pd.option_context("display.width", 220, "display.max_rows", 500):
+            print(res[["query", "archive", "obsmode", "object", "ra", "dec", "date-avg", "exptime", "snr", "wmin", "wmax",
+                       "public", "filename"]].to_string(index=False, float_format=lambda x: f"{x:.1f}"))
+        if a.retrieve or a.dry_run:
+            st = vo.retrieve(res, a.outdir, dry_run=a.dry_run,
+                             progress=lambda i, n, s: print(f"\r{i}/{n} {s}", end="", file=sys.stderr))
+            print("\n" + st["status"].value_counts().to_string())
+        return 0
     queries += [Query("prog", p) for p in a.program]
     for n in a.night:
         nt = parse_night(n)
@@ -955,7 +1113,7 @@ def main(argv=None) -> int:
                           progress=lambda i, n, u, v: print(f"\rS/N {i}/{n}", end="", file=sys.stderr))
         print(file=sys.stderr)
     with pd.option_context("display.width", 200, "display.max_rows", 500):
-        print(obs[["query"] + SHOW_COLUMNS[:6] + ["snr", "sep_arcsec", "match"]]
+        print(obs[["query"] + SHOW_COLUMNS[:3] + ["ra", "dec"] + SHOW_COLUMNS[3:6] + ["snr", "sep_arcsec", "match"]]
               .to_string(index=False, float_format=lambda x: f"{x:.1f}"))
     print("\n" + obs.groupby("query", sort=False).size().to_string(), file=sys.stderr)
 
